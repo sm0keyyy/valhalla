@@ -1,4 +1,6 @@
 #include "sif/autocost.h"
+
+#include <array>
 #include "baldr/accessrestriction.h"
 #include "baldr/directededge.h"
 #include "baldr/graphconstants.h"
@@ -296,6 +298,12 @@ public:
    * factors, this value will always be 1.
    */
   virtual float AStarCostFactor() const override {
+    // CarVitals 0008: under fuel costing edge costs are scaled gallons and can
+    // legitimately clamp to 0, so the only admissible A* factor is 0 (degrades
+    // bidirectional A* to Dijkstra — correct, and fine for our offline use).
+    if (fuel_cost_) {
+      return 0.0f;
+    }
     return kSpeedFactor[top_speed_] * static_cast<float>(min_linear_cost_factor_);
   }
 
@@ -361,6 +369,21 @@ public:
   float width_;  // Vehicle width in meters
   float length_; // Vehicle length in meters
   float weight_; // Vehicle weight in metric tons
+
+  // CarVitals fuel-cost (per-request via costing_options; default 0/false → stock)
+  bool fuel_cost_;     // when true, EdgeCost expands by gallons not seconds
+  float fuel_a_;       // gal/hr (idle/time term)
+  float fuel_b_;       // gal/mi (rolling term)
+  float fuel_grade_k_; // gal/mi per +1% grade
+  float fuel_scale_;   // gallons→seconds-magnitude bridge
+  // CarVitals 0008 physics extension (all default 0 → identical to 0006 field)
+  float fuel_v_k_;       // gal/mi per mph
+  float fuel_v2_k_;      // gal/mi per mph²
+  float fuel_grade_v_k_; // gal/mi per (%grade·mph)
+  float fuel_dvp_k_;     // gal/mi per mph of Δv⁺ at transitions
+  float fuel_turn_k_;    // gal/mi added on turning transitions
+  float fuel_rnd_k_;     // gal/mi added on roundabout edges
+  std::array<float, 8> fuel_class_k_; // per-RoadClass gal/mi offset
 };
 
 // Constructor
@@ -414,6 +437,24 @@ AutoCost::AutoCost(const Costing& costing, uint32_t access_mask)
   width_ = costing_options.width();
   length_ = costing_options.length();
   weight_ = costing_options.weight();
+
+  // CarVitals fuel-cost coefficients (per-request; default 0/false → stock auto)
+  fuel_cost_ = costing_options.fuel_cost();
+  fuel_a_ = costing_options.fuel_a();
+  fuel_b_ = costing_options.fuel_b();
+  fuel_grade_k_ = costing_options.fuel_grade_k();
+  fuel_scale_ = costing_options.fuel_scale();
+  // CarVitals 0008 physics extension
+  fuel_v_k_ = costing_options.fuel_v_k();
+  fuel_v2_k_ = costing_options.fuel_v2_k();
+  fuel_grade_v_k_ = costing_options.fuel_grade_v_k();
+  fuel_dvp_k_ = costing_options.fuel_dvp_k();
+  fuel_turn_k_ = costing_options.fuel_turn_k();
+  fuel_rnd_k_ = costing_options.fuel_rnd_k();
+  fuel_class_k_.fill(0.0f);
+  for (int i = 0; i < costing_options.fuel_class_k_size() && i < 8; ++i) {
+    fuel_class_k_[i] = costing_options.fuel_class_k(i);
+  }
 }
 
 // Check if access is allowed on the specified edge.
@@ -505,6 +546,32 @@ Cost AutoCost::EdgeCost(const baldr::DirectedEdge* edge,
 
   auto final_speed = std::min(edge_speed, top_speed_);
 
+  // CarVitals fuel-cost (per-request): expand by gallons (a/v + b + grade_k·grade)
+  // over per-edge speed + grade. Both Cost fields = scaled gallons so the Dijkstra
+  // orders by fuel AND the iso grid records it (contour by gallons via the scaled
+  // {time} threshold); path_distance stays real meters so the hierarchy-limit gate
+  // (0001) is unaffected. Road-class/surface/density terms extend this same sum.
+  if (fuel_cost_) {
+    const float length_mi = edge->length() * kMilePerMeter;
+    const float speed_mph = std::max(1.0f, static_cast<float>(final_speed) * kMilePerKm);
+    // Canonical Valhalla grade decode: (weighted_grade - 6.0)/0.6 (directededge.cc:647)
+    const float grade_pct = (static_cast<float>(edge->weighted_grade()) - 6.0f) / 0.6f;
+    // 0008 physics form (validated prototype/edge-fuel-model): road-load polynomial
+    // + grade interaction + per-road-class offset + roundabout. Clamped ≥ 0 per edge
+    // (matches the offline fit's clip(rate, 0); also keeps Dijkstra labels monotone).
+    float gal_per_mi = fuel_a_ / speed_mph + fuel_b_ + fuel_v_k_ * speed_mph +
+                       fuel_v2_k_ * speed_mph * speed_mph +
+                       (fuel_grade_k_ + fuel_grade_v_k_ * speed_mph) * grade_pct +
+                       fuel_class_k_[static_cast<uint32_t>(edge->classification()) & 7u];
+    if (edge->roundabout()) {
+      gal_per_mi += fuel_rnd_k_;
+    }
+    if (gal_per_mi < 0.0f)
+      gal_per_mi = 0.0f;
+    const float fuel_secs = length_mi * gal_per_mi * fuel_scale_;
+    return Cost(fuel_secs, fuel_secs);
+  }
+
   float sec = edge->length() * kSpeedFactor[final_speed];
 
   if (shortest_) {
@@ -569,8 +636,45 @@ Cost AutoCost::EdgeCost(const baldr::DirectedEdge* edge,
 Cost AutoCost::TransitionCost(const baldr::DirectedEdge* edge,
                               const baldr::NodeInfo* node,
                               const EdgeLabel& pred,
-                              const graph_tile_ptr& /*tile*/,
+                              const graph_tile_ptr& tile,
                               const std::function<LimitedGraphReader()>& /*reader_getter*/) const {
+  // CarVitals fuel-cost (0008): transitions carry the model's kinetic-energy and
+  // turn terms, scaled by the NEXT edge's length (the offline fit's per-mile Δv⁺/
+  // turn covariates × len_mi). Δv⁺ only + clamp ≥ 0: signed Δv discounts would
+  // make labels non-monotone and break Dijkstra's label-setting. Pred speed comes
+  // from its opposing edge at this node (same tile, no reader round-trip). With
+  // all 0008 coefficients at 0 this returns {} — the 0006 behavior.
+  if (fuel_cost_) {
+    float rate = 0.0f;
+    if (fuel_dvp_k_ != 0.0f && node != nullptr && tile != nullptr &&
+        pred.opp_local_idx() < node->edge_count()) {
+      const baldr::DirectedEdge* opp_pred =
+          tile->directededge(node->edge_index() + pred.opp_local_idx());
+      // Same speed basis as EdgeCost/trace capture (GetSpeed, flow-adjusted) —
+      // raw edge->speed() disagrees on ~enough edges to fire phantom dv+
+      // (measured +5% route fuel). Both edges live in the node's tile.
+      uint8_t flow_a = 0, flow_b = 0;
+      const float ev = std::min(tile->GetSpeed(edge, flow_mask_, baldr::kInvalidSecondsOfWeek,
+                                               false, &flow_a, 0),
+                                top_speed_);
+      const float pv = std::min(tile->GetSpeed(opp_pred, flow_mask_, baldr::kInvalidSecondsOfWeek,
+                                               false, &flow_b, 0),
+                                top_speed_);
+      const float dv = (ev - pv) * kMilePerKm;
+      if (dv > 0.0f) {
+        rate += fuel_dvp_k_ * dv;
+      }
+    }
+    if (fuel_turn_k_ != 0.0f &&
+        edge->turntype(pred.opp_local_idx()) != baldr::Turn::Type::kStraight) {
+      rate += fuel_turn_k_;
+    }
+    if (rate <= 0.0f) {
+      return {};
+    }
+    const float fuel_secs = edge->length() * kMilePerMeter * rate * fuel_scale_;
+    return Cost(fuel_secs, fuel_secs);
+  }
   // Get the transition cost for country crossing, ferry, gate, toll booth,
   // destination only, alley, maneuver penalty
   uint32_t idx = pred.opp_local_idx();
@@ -644,6 +748,15 @@ Cost AutoCost::TransitionCostReverse(const uint32_t idx,
                                      const std::function<LimitedGraphReader()>& /*reader_getter*/,
                                      const bool has_measured_speed,
                                      const InternalTurn internal_turn) const {
+  // CarVitals 0008: fuel costing never runs a reverse expansion — route_action
+  // pins fuel routes to timedep_forward (zero-cost clamped edges + direction-
+  // asymmetric Δv terms break bidirectional A*), and CarVitals never issues
+  // arrive_by fuel requests. Return zero so IF a reverse expansion ever ran,
+  // it would under-count transitions rather than apply a wrong-signed Δv (the
+  // reverse tree walks against driving order, flipping the Δv sign).
+  if (fuel_cost_) {
+    return {};
+  }
   // Get the transition cost for country crossing, ferry, gate, toll booth,
   // destination only, alley, maneuver penalty
   Cost c = base_transition_cost(node, edge, pred, idx);
@@ -721,6 +834,29 @@ void ParseAutoCostOptions(const rapidjson::Document& doc,
   JSON_PBF_RANGED_DEFAULT(co, kProbabilityRange, json, "/restriction_probability",
                           restriction_probability, warnings);
   JSON_PBF_RANGED_DEFAULT(co, kVehicleSpeedRange, json, "/top_speed", top_speed, warnings);
+
+  // CarVitals fuel-cost (per-request). fuel_cost is a plain bool → _V2 macro; the
+  // floats are unbounded model coefficients → direct rapidjson::get with the proto
+  // value as fallback (so a PBF-provided value survives a JSON omission).
+  JSON_PBF_DEFAULT_V2(co, false, json, "/fuel_cost", fuel_cost);
+  co->set_fuel_a(rapidjson::get<float>(json, "/fuel_a", co->fuel_a()));
+  co->set_fuel_b(rapidjson::get<float>(json, "/fuel_b", co->fuel_b()));
+  co->set_fuel_grade_k(rapidjson::get<float>(json, "/fuel_grade_k", co->fuel_grade_k()));
+  co->set_fuel_scale(rapidjson::get<float>(json, "/fuel_scale", co->fuel_scale()));
+  // CarVitals 0008 physics extension
+  co->set_fuel_v_k(rapidjson::get<float>(json, "/fuel_v_k", co->fuel_v_k()));
+  co->set_fuel_v2_k(rapidjson::get<float>(json, "/fuel_v2_k", co->fuel_v2_k()));
+  co->set_fuel_grade_v_k(rapidjson::get<float>(json, "/fuel_grade_v_k", co->fuel_grade_v_k()));
+  co->set_fuel_dvp_k(rapidjson::get<float>(json, "/fuel_dvp_k", co->fuel_dvp_k()));
+  co->set_fuel_turn_k(rapidjson::get<float>(json, "/fuel_turn_k", co->fuel_turn_k()));
+  co->set_fuel_rnd_k(rapidjson::get<float>(json, "/fuel_rnd_k", co->fuel_rnd_k()));
+  auto fuel_class_k = rapidjson::get_optional<rapidjson::Value::ConstArray>(json, "/fuel_class_k");
+  if (fuel_class_k) {
+    co->clear_fuel_class_k();
+    for (const auto& v : *fuel_class_k) {
+      co->add_fuel_class_k(v.IsNumber() ? v.GetFloat() : 0.0f);
+    }
+  }
 }
 
 cost_ptr_t CreateAutoCost(const Costing& costing_options) {

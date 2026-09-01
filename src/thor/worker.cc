@@ -4,10 +4,21 @@
 
 #include <boost/property_tree/ptree.hpp>
 
+#include <sys/mman.h> // CarVitals fork (I/O-F2): MADV_DONTNEED / COLD / PAGEOUT
+
+#include <cstdlib> // CarVitals fork (I/O-F2): getenv for the tile-reclaim gate
 #include <functional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+// Linux added MADV_COLD/PAGEOUT in 5.4; guard for older build headers.
+#ifndef MADV_COLD
+#define MADV_COLD 20
+#endif
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
 
 using namespace valhalla;
 using namespace valhalla::midgard;
@@ -364,6 +375,34 @@ void thor_worker_t::cleanup() {
   isochrone_gen.Clear();
   centroid_gen.Clear();
   matcher_factory.ClearFullCache();
+  // CarVitals fork (R2-35): the matcher retains the last trace's full match state
+  // (up to 15k Measurements + candidate Locations + per-state LabelSets — tens of
+  // MB/thread) until the next request overwrites it; ClearFullCache() can't reach
+  // it. Release it now — serialization has completed by cleanup().
+  matcher.reset();
+  // CarVitals fork (I/O-F2): return the tile_extract page cache to the kernel
+  // after the request so settled RSS falls back toward baseline (RAM-heavy
+  // single-user isochrone workload). VALHALLA_TILE_RECLAIM mode (default off):
+  //   dontneed | 1 → free now, next request re-faults the whole working set;
+  //   cold          → mark inactive, reclaimed only under pressure (cheaper
+  //                   back-to-back access);
+  //   pageout       → actively reclaim now via the normal reclaim path.
+  static const int kReclaimAdvice = []() -> int {
+    const char* e = std::getenv("VALHALLA_TILE_RECLAIM");
+    if (!e)
+      return -1;
+    const std::string m(e);
+    if (m == "dontneed" || m == "1")
+      return MADV_DONTNEED;
+    if (m == "cold")
+      return MADV_COLD;
+    if (m == "pageout")
+      return MADV_PAGEOUT;
+    return -1;
+  }();
+  if (kReclaimAdvice >= 0) {
+    reader->DropTileExtractPages(kReclaimAdvice);
+  }
   if (reader->OverCommitted()) {
     reader->Trim();
   }

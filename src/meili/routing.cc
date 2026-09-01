@@ -363,11 +363,18 @@ find_shortest_path(baldr::GraphReader& reader,
   Label label;
   const sif::TravelMode travelmode = costing->travel_mode();
 
-  // Destinations along edges
-  std::unordered_map<baldr::GraphId, std::unordered_set<uint16_t>> edge_dests;
+  // Destinations along edges / at nodes. thread_local + cleared each call
+  // (CarVitals fork CPU-N1): these per-(state-pair) destination-correlation maps
+  // were reallocated on every find_shortest_path call — which fires once per
+  // Viterbi state-pair (candidates x trace length) on every map-match. Reusing
+  // the bucket storage across calls is identical in behavior (cleared up front)
+  // and safe (find_shortest_path is not re-entrant per thread); it trades a
+  // little retained capacity for far less allocator churn on the ingest path.
+  thread_local std::unordered_map<baldr::GraphId, std::unordered_set<uint16_t>> edge_dests;
+  edge_dests.clear();
 
-  // Destinations at nodes
-  std::unordered_map<baldr::GraphId, std::unordered_set<uint16_t>> node_dests;
+  thread_local std::unordered_map<baldr::GraphId, std::unordered_set<uint16_t>> node_dests;
+  node_dests.clear();
 
   // Lambda for heuristic
   float search_rad2 = search_radius * search_radius;

@@ -49,6 +49,13 @@ public:
    */
   virtual void Clear();
 
+  // CarVitals fork (R2-12): plumb an interrupt so a runaway expansion can be
+  // aborted (mirrors AStarPathAlgorithm::set_interrupt; the worker sets it the
+  // same way route_action does for the astar algorithms).
+  void set_interrupt(const std::function<void()>* interrupt) {
+    interrupt_ = interrupt;
+  }
+
   /**
    * Compute the best first graph traversal from a list locations
    * @param expansion_type  What type of expansion should be run
@@ -171,7 +178,10 @@ protected:
   // separately from the other paths
   bool multipath_;
 
-  // TODO: add an interrupt here so that the caller can abort the main loop externally
+  // CarVitals fork (R2-12): set via set_interrupt(); the Compute loops call it
+  // every kDijkstraInterruptInterval settled edges so prime_server's interrupt +
+  // the Node 60s timeout can actually cancel a runaway isochrone expansion.
+  const std::function<void()>* interrupt_ = nullptr;
 
   /**
    * Initialization prior to computing the graph expansion

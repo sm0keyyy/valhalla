@@ -125,6 +125,21 @@ void loki_worker_t::parse_costing(Api& api, bool allow_none) {
     throw valhalla_exception_t{124};
   }
 
+  // CarVitals fork (R2-2): the fuel EdgeCost scales gallons by fuel_scale; a
+  // fuel_cost=true request with fuel_scale<=0 yields zero/negative edge costs so
+  // the expansion never prunes → whole-graph (NA-wide) expansion, the OOM class,
+  // for ANY action (0010's guard only fires when a {fuel} contour is present).
+  // Reject it at the loki boundary regardless of action. ParseAutoCostOptions
+  // validates nothing upstream.
+  for (const auto& pair : options.costings()) {
+    const auto& co = pair.second.options();
+    if (co.fuel_cost() && !(co.fuel_scale() > 0.0f)) {
+      // Reuses 151 (400) with a custom message, matching the sibling 0010 fuel
+      // contour guard in isochrone_action.cc.
+      throw valhalla_exception_t{151, " fuel_cost=true requires fuel_scale>0"};
+    }
+  }
+
   if (!allow_hard_exclusions) {
     bool exclusion_detected = false;
     for (auto& pair : options.costings()) {

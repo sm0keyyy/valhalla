@@ -20,6 +20,11 @@ namespace thor {
  */
 class Isochrone : public Dijkstras {
 public:
+  // CarVitals fork (R2-23): Dijkstras::Clear() frees labels/status/queue but not
+  // the isotile grid (a fully-committed shared_ptr member). Release it too so it
+  // doesn't sit resident per worker thread between requests.
+  void Clear() override;
+
   /**
    * Constructor.
    * @param config A config object of key, value pairs

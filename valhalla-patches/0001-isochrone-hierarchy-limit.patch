@@ -1,0 +1,60 @@
+diff --git a/src/thor/dijkstras.cc b/src/thor/dijkstras.cc
+index f7038fc02..7c7ffb705 100644
+--- a/src/thor/dijkstras.cc
++++ b/src/thor/dijkstras.cc
+@@ -3,6 +3,7 @@
+ #include "midgard/logging.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ using namespace valhalla::midgard;
+ using namespace valhalla::baldr;
+@@ -11,6 +12,30 @@ using namespace valhalla::sif;
+ namespace valhalla {
+ namespace thor {
+ 
++// CarVitals isochrone hierarchy limit (fork patch): beyond this path-distance
++// from origin (meters), Dijkstra expansion stops descending to more-local
++// hierarchy levels — riding arterials/highways instead of enumerating every
++// residential edge, the dominant isochrone CPU + working-set cost. The
++// fuel-isochrone's 64-sector radial warp discards this far-field detail, so the
++// contour stays valid for CarVitals' use. Env-tunable so the threshold can be
++// swept WITHOUT rebuilding; 0 = upstream behavior (no limit).
++static const uint32_t kIsoHierDistM = []() -> uint32_t {
++  const char* e = std::getenv("VALHALLA_ISO_HIER_DIST_M");
++  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 25000u;
++}();
++
++// Which hierarchy level the distance gate applies to (the LOWER level being
++// descended INTO). Levels: 0=highway, 1=arterial/collector, 2=local/residential.
++// Default 2 → beyond the threshold we keep expanding the full arterial+collector
++// network (level 0/1) and only stop descending into the residential explosion
++// (level 2). That residential level is the edge-count blowup (the RAM win) while
++// the collectors are what keep the contour road-faithful (the accuracy) — so
++// gating at 2 recovers the under-reach that gating all descents (set to 1) costs.
++static const uint32_t kIsoHierGateLevel = []() -> uint32_t {
++  const char* e = std::getenv("VALHALLA_ISO_HIER_GATE_LEVEL");
++  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 2u;
++}();
++
+ // Default constructor
+ Dijkstras::Dijkstras(const boost::property_tree::ptree& config)
+     : mode_(travel_mode_t::kDrive), access_mode_(kAutoAccess),
+@@ -247,6 +272,16 @@ void Dijkstras::ExpandInner(baldr::GraphReader& graphreader,
+   if (!from_transition && nodeinfo->transition_count() > 0) {
+     const baldr::NodeTransition* trans = tile->transition(nodeinfo->transition_index());
+     for (uint32_t i = 0; i < nodeinfo->transition_count(); ++i, ++trans) {
++      // Hierarchy limit (CarVitals fork): far from origin, don't descend INTO a
++      // gated level (kIsoHierGateLevel, default 2 = local/residential only).
++      // Cuts the far-field residential edge explosion — the dominant isochrone
++      // cost — while keeping the arterial/collector network expanded so the
++      // contour stays road-faithful (level number increases downward).
++      if (kIsoHierDistM && trans->endnode().level() > node.level() &&
++          trans->endnode().level() >= kIsoHierGateLevel &&
++          pred.path_distance() > kIsoHierDistM) {
++        continue;
++      }
+       ExpandInner<expansion_direction>(graphreader, trans->endnode(), pred, pred_idx, opp_pred_edge,
+                                        true, offset_time);
+     }

@@ -85,7 +85,11 @@ std::vector<int8_t> encode_btf_elevation(const std::unique_ptr<valhalla::skadi::
   uint32_t n = static_cast<uint32_t>(length / interval) + 1;
   std::vector<double> heights(n);
   heights.front() = h1;
-  float delta = (h2 - h1) / n;
+  // CarVitals fork (R2-69): interpolate over the (n-1) intervals between the n
+  // postings, not n — dividing by n under-slopes the whole edge AND leaves a kink
+  // in the final segment (heights[n-2] falls short of h2). n>=2 always here
+  // (sampling_interval divides length into >=1 integral samples). Was: / n.
+  float delta = (h2 - h1) / (n - 1);
   for (uint32_t i = 1; i < n - 1; ++i) {
     heights[i] = heights[i - 1] + delta;
   }
@@ -172,14 +176,23 @@ void add_elevations_to_single_tile(GraphReader& graphreader,
 
       // Get the heights at each sampled point.
       std::vector<double> heights(resampled.size());
-      if (directededge.bridge() || directededge.tunnel() || directededge.use() == Use::kFerry) {
+      // CarVitals fork (R2-62): a shortcut edge ORs the bridge/tunnel bit from ANY
+      // constituent, so a long interstate shortcut with one overpass would get
+      // whole-length LINEAR elevation here, erasing its hill structure. Exclude
+      // shortcuts from the BTF linear path — they take the real DEM-sampled else
+      // branch; only genuine bridge/tunnel/ferry edges linearize.
+      if (!directededge.is_shortcut() &&
+          (directededge.bridge() || directededge.tunnel() || directededge.use() == Use::kFerry)) {
         // Get height at beginning and end of bridge/tunnel
         std::vector<PointLL> tmp;
         tmp.emplace_back(resampled.front());
         tmp.emplace_back(resampled.back());
         auto h = sample->get_all(tmp);
         heights[0] = h[0];
-        float dh = (h[1] - heights[0]) / heights.size();
+        // CarVitals fork (R2-69): interpolate over (size-1) intervals, not size, so
+        // the final posting lands on h[1] instead of falling short (kink). resampled
+        // always has >=2 points. Was: / heights.size().
+        float dh = (h[1] - heights[0]) / (heights.size() - 1);
         for (size_t i = 1; i < heights.size(); ++i) {
           heights[i] = heights[i - 1] + dh;
         }
@@ -221,7 +234,10 @@ void add_elevations_to_single_tile(GraphReader& graphreader,
       // Bridges, tunnels, ferries are special cases. Increment the new edge info offset.
       std::vector<int8_t> encoded;
       auto wayid = tilebuilder.edgeinfo(&directededge).wayid();
-      if (directededge.bridge() || directededge.tunnel() || directededge.use() == Use::kFerry) {
+      // CarVitals fork (R2-62): mirror the shortcut exclusion above — a shortcut
+      // takes the real per-shape encode, not the BTF linear one.
+      if (!directededge.is_shortcut() &&
+          (directededge.bridge() || directededge.tunnel() || directededge.use() == Use::kFerry)) {
         encoded = encode_btf_elevation(sample, shape, length, wayid);
       } else {
         encoded = encode_edge_elevation(sample, shape, length, wayid);

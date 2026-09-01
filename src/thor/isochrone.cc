@@ -1,8 +1,10 @@
 #include "thor/isochrone.h"
 #include "midgard/distanceapproximator.h"
 #include "midgard/logging.h"
+#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
 
 #include <algorithm>
+#include <cstdlib>
 
 using namespace valhalla::midgard;
 using namespace valhalla::baldr;
@@ -70,6 +72,28 @@ void Isochrone::ConstructIsoTile(const bool multimodal,
   bool has_time = max_time_itr->has_time_case();
   auto max_minutes =
       has_time ? max_time_itr->time() + METRIC_PADDING : std::numeric_limits<float>::min();
+  // CarVitals 0010: fuel contours ride the time dimension as scaled gallons —
+  // they must size the grid + termination budget exactly like the equivalent
+  // {time} request, or the expansion terminates immediately (empty contours).
+  {
+    float fuel_scale = 0.0f;
+    auto costing_itr = api.options().costings().find(api.options().costing_type());
+    if (costing_itr != api.options().costings().end() &&
+        costing_itr->second.options().fuel_cost()) {
+      fuel_scale = costing_itr->second.options().fuel_scale();
+    }
+    if (fuel_scale > 0.0f) {
+      for (const auto& contour : api.options().contours()) {
+        if (contour.has_fuel_case()) {
+          const float fuel_min = contour.fuel() * fuel_scale / 60.0f + METRIC_PADDING;
+          if (!has_time || fuel_min > max_minutes) {
+            has_time = true;
+            max_minutes = fuel_min;
+          }
+        }
+      }
+    }
+  }
   auto max_dist_itr =
       std::max_element(api.options().contours().begin(), api.options().contours().end(),
                        [](const auto& a, const auto& b) {
@@ -175,10 +199,30 @@ std::shared_ptr<const GriddedData<2>> Isochrone::Expand(const ExpansionType& exp
                                                         const sif::mode_costing_t& mode_costing,
                                                         const travel_mode_t mode) {
   // Initialize and create the isotile
-  ConstructIsoTile(expansion_type == ExpansionType::multimodal, api, mode);
+  {
+    midgard::instr::Span _s("iso.construct_tile"); // grid alloc (sized to contour bbox)
+    ConstructIsoTile(expansion_type == ExpansionType::multimodal, api, mode);
+  }
   // Compute the expansion
-  Dijkstras::Expand(expansion_type, api, reader, mode_costing, mode);
+  {
+    midgard::instr::Span _s("iso.dijkstra"); // settle edges + UpdateIsoTile marking
+    Dijkstras::Expand(expansion_type, api, reader, mode_costing, mode);
+  }
+  // Working-set proxy: number of edges settled by the Dijkstra. This is what
+  // the hierarchy-limit patch (0001) shrinks; pair it with the phase times to
+  // see whether the cost is expansion breadth vs grid/serialize.
+  midgard::instr::counter("iso.edges_settled", static_cast<double>(bdedgelabels_.size()));
   return isotile_;
+}
+
+// CarVitals fork (R2-23): the base Clear() frees the adjacency list, edge status,
+// and edge labels but leaves isotile_ resident (a GriddedData grid fully committed
+// at construct — ~65 MB at tank scale, up to ~1 GB across 8 worker threads while
+// idle). Release it here. Safe: the serializer consumes the grid within the request
+// (thor/worker.cc), before cleanup() invokes Clear().
+void Isochrone::Clear() {
+  Dijkstras::Clear();
+  isotile_.reset();
 }
 
 void Isochrone::UpdateIsoTileAlongSegment(const midgard::PointLL& from,
@@ -213,16 +257,20 @@ void Isochrone::UpdateIsoTile(const EdgeLabel& pred,
                               const PointLL& ll,
                               float secs0,
                               float dist0) {
-  // Skip if the opposing edge has already been settled.
-  graph_tile_ptr t2;
-  GraphId opp = graphreader.GetOpposingEdgeId(pred.edgeid(), t2);
-  EdgeStatusInfo es = edgestatus_.Get(opp);
-  // process origin edge even if its opposite edge is permanent
-  if (es.set() == EdgeSet::kPermanent && !pred.origin()) {
-    return;
-  }
+  // CarVitals fork (CPU-F1, env VALHALLA_ISO_SKIP_OPP_PRUNE=1, default off):
+  // the opposing-edge lookup (GetOpposingEdgeId = up to two tile-cache probes +
+  // a NodeInfo read, plus an edgestatus map probe) runs once per settled edge
+  // but is only NEEDED on the short-edge branch (to find ll0). On the long-edge
+  // branch it serves only the "opposing already settled" prune, whose effect is
+  // idempotent (UpdateIsoTileAlongSegment marks via SetIfLessThan). When on, we
+  // skip that prune on the long-edge branch and resolve the opposing edge only
+  // when the short-edge branch needs it — output-identical, less per-edge work.
+  static const bool kSkipOppPrune = []() {
+    const char* e = std::getenv("VALHALLA_ISO_SKIP_OPP_PRUNE");
+    return e && e[0] == '1';
+  }();
 
-  // Get the DirectedEdge because we'll need its shape
+  // Get the DirectedEdge (cheap; needed for the transit/ferry test + length).
   graph_tile_ptr tile = graphreader.GetGraphTile(pred.edgeid().tile_base());
   const DirectedEdge* edge = tile->directededge(pred.edgeid());
 
@@ -232,14 +280,30 @@ void Isochrone::UpdateIsoTile(const EdgeLabel& pred,
     return;
   }
 
+  // For short edges just mark the segment between the 2 nodes of the edge. This
+  // avoids getting the shape for short edges.
+  auto len = pred.origin() ? pred.path_distance() : edge->length();
+  const bool short_edge = len < shape_interval_ * 1.5f;
+
+  // Opposing edge: always resolved for short edges (the segment endpoint ll0
+  // needs it); for long edges only to drive the already-settled prune (elided
+  // when kSkipOppPrune). Origin edge is processed even if its opposite edge is
+  // permanent.
+  graph_tile_ptr t2;
+  GraphId opp;
+  if (short_edge || !kSkipOppPrune) {
+    opp = graphreader.GetOpposingEdgeId(pred.edgeid(), t2);
+    EdgeStatusInfo es = edgestatus_.Get(opp);
+    if (es.set() == EdgeSet::kPermanent && !pred.origin()) {
+      return;
+    }
+  }
+
   // Get the time and distance at the end node of the predecessor
   float secs1 = pred.cost().secs;
   float dist1 = static_cast<float>(pred.path_distance());
 
-  // For short edges just mark the segment between the 2 nodes of the edge. This
-  // avoid getting the shape for short edges.
-  auto len = pred.origin() ? pred.path_distance() : edge->length();
-  if (len < shape_interval_ * 1.5f) {
+  if (short_edge) {
     PointLL ll0 = tile->get_node_ll(t2->directededge(opp)->endnode());
     if (pred.origin()) {
       // interpolate ll0 for origin edge using edge_label.path_distance()

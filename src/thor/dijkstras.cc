@@ -3,6 +3,7 @@
 #include "midgard/logging.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 using namespace valhalla::midgard;
 using namespace valhalla::baldr;
@@ -10,6 +11,46 @@ using namespace valhalla::sif;
 
 namespace valhalla {
 namespace thor {
+
+// CarVitals isochrone hierarchy limit (fork patch): beyond this path-distance
+// from origin (meters), Dijkstra expansion stops descending to more-local
+// hierarchy levels — riding arterials/highways instead of enumerating every
+// residential edge, the dominant isochrone CPU + working-set cost. The
+// fuel-isochrone's 64-sector radial warp discards this far-field detail, so the
+// contour stays valid for CarVitals' use. Env-tunable so the threshold can be
+// swept WITHOUT rebuilding; 0 = upstream behavior (no limit).
+static const uint32_t kIsoHierDistM = []() -> uint32_t {
+  const char* e = std::getenv("VALHALLA_ISO_HIER_DIST_M");
+  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 25000u;
+}();
+
+// Which hierarchy level the distance gate applies to (the LOWER level being
+// descended INTO). Levels: 0=highway, 1=arterial/collector, 2=local/residential.
+// Default 2 → beyond the threshold we keep expanding the full arterial+collector
+// network (level 0/1) and only stop descending into the residential explosion
+// (level 2). That residential level is the edge-count blowup (the RAM win) while
+// the collectors are what keep the contour road-faithful (the accuracy) — so
+// gating at 2 recovers the under-reach that gating all descents (set to 1) costs.
+static const uint32_t kIsoHierGateLevel = []() -> uint32_t {
+  const char* e = std::getenv("VALHALLA_ISO_HIER_GATE_LEVEL");
+  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 2u;
+}();
+
+// CarVitals fork (R2-12): how often the Compute loops poll the interrupt (in
+// settled edges). Matches thor's kInterruptIterationsInterval (pathalgorithm.h).
+static constexpr uint32_t kDijkstraInterruptInterval = 5000;
+
+// CarVitals isochrone shortcut-riding (fork patch 0007): beyond this path-distance
+// from origin (meters), the forward Dijkstra RIDES shortcut edges (collapsing a
+// long highway run into a single settled label) and SUPPRESSES the underlying
+// edges that shortcut supersedes — instead of enumerating every level-0/1 edge.
+// The isochrone has no opposing search, so unlike bidirectional A* there is
+// nothing to synchronize: the ride decision is a pure local distance gate. Cuts
+// the settled-edge working set on tank-scale isochrones. 0 = upstream (off).
+static const uint32_t kIsoShortcutDistM = []() -> uint32_t {
+  const char* e = std::getenv("VALHALLA_ISO_SHORTCUT_DIST_M");
+  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+}();
 
 // Default constructor
 Dijkstras::Dijkstras(const boost::property_tree::ptree& config)
@@ -123,12 +164,31 @@ void Dijkstras::ExpandInner(baldr::GraphReader& graphreader,
   GraphId edgeid = {node.tileid(), node.level(), nodeinfo->edge_index()};
   EdgeStatusInfo* es = edgestatus_.GetPtr(edgeid, tile, pred.path_id());
   const DirectedEdge* directededge = tile->directededge(edgeid);
+  // Per-node shortcut mask (CarVitals 0007): set when we ride a shortcut so we
+  // can suppress the regular edges it supersedes. A shortcut and the edges it
+  // supersedes leave the same node, so node-local scope is sufficient.
+  uint32_t shortcuts = 0;
   for (uint32_t i = 0; i < nodeinfo->edge_count(); ++i, ++directededge, ++edgeid, ++es) {
-    // Skip this edge if permanently labeled (best path already found to this
-    // directed edge). skip shortcuts or if no access is allowed to this edge
-    // (based on the costing method) or if a complex restriction exists for
-    // this path.
-    if (directededge->is_shortcut() || es->set() == EdgeSet::kPermanent ||
+    // Suppress regular edges superseded by a shortcut we're riding past the
+    // threshold (CarVitals 0007).
+    if (shortcuts & directededge->superseded()) {
+      continue;
+    }
+    // Shortcut handling (CarVitals 0007): upstream always skips shortcuts. Past
+    // kIsoShortcutDistM from origin we RIDE the shortcut and record its mask so
+    // the superseded underlying edges (above) are suppressed; otherwise fall back
+    // to upstream behavior (skip the shortcut, expand the underlying edges).
+    if (directededge->is_shortcut()) {
+      if (kIsoShortcutDistM && pred.path_distance() > kIsoShortcutDistM) {
+        shortcuts |= directededge->shortcut();
+        // fall through and settle this shortcut edge normally
+      } else {
+        continue;
+      }
+    }
+    // Skip this edge if permanently labeled (best path already found) or if no
+    // access is allowed to this edge (based on the costing method).
+    if (es->set() == EdgeSet::kPermanent ||
         !((FORWARD ? directededge->forwardaccess() : directededge->reverseaccess()) & access_mode_)) {
       continue;
     }
@@ -247,6 +307,16 @@ void Dijkstras::ExpandInner(baldr::GraphReader& graphreader,
   if (!from_transition && nodeinfo->transition_count() > 0) {
     const baldr::NodeTransition* trans = tile->transition(nodeinfo->transition_index());
     for (uint32_t i = 0; i < nodeinfo->transition_count(); ++i, ++trans) {
+      // Hierarchy limit (CarVitals fork): far from origin, don't descend INTO a
+      // gated level (kIsoHierGateLevel, default 2 = local/residential only).
+      // Cuts the far-field residential edge explosion — the dominant isochrone
+      // cost — while keeping the arterial/collector network expanded so the
+      // contour stays road-faithful (level number increases downward).
+      if (kIsoHierDistM && trans->endnode().level() > node.level() &&
+          trans->endnode().level() >= kIsoHierGateLevel &&
+          pred.path_distance() > kIsoHierDistM) {
+        continue;
+      }
       ExpandInner<expansion_direction>(graphreader, trans->endnode(), pred, pred_idx, opp_pred_edge,
                                        true, offset_time);
     }
@@ -323,7 +393,13 @@ void Dijkstras::Compute(google::protobuf::RepeatedPtrField<valhalla::Location>& 
 
   // Compute the isotile
   auto cb_decision = ExpansionRecommendation::continue_expansion;
+  uint32_t interrupt_n = 0;
   while (cb_decision != ExpansionRecommendation::stop_expansion) {
+    // CarVitals fork (R2-12): poll the interrupt so a runaway expansion aborts
+    // instead of burning a worker + GBs until OOM (the client already retries).
+    if (interrupt_ && (interrupt_n++ % kDijkstraInterruptInterval) == 0) {
+      (*interrupt_)();
+    }
     // Get next element from adjacency list. Check that it is valid. An
     // invalid label indicates there are no edges that can be expanded.
     uint32_t predindex = adjacencylist_.pop();
@@ -714,7 +790,12 @@ void Dijkstras::ComputeMultiModal(
 
   // Expand using adjacency list until we exceed threshold
   auto cb_decision = ExpansionRecommendation::continue_expansion;
+  uint32_t interrupt_n = 0;
   while (cb_decision != ExpansionRecommendation::stop_expansion) {
+    // CarVitals fork (R2-12): poll the interrupt so a runaway expansion aborts.
+    if (interrupt_ && (interrupt_n++ % kDijkstraInterruptInterval) == 0) {
+      (*interrupt_)();
+    }
     // Get next element from adjacency list. Check that it is valid. An
     // invalid label indicates there are no edges that can be expanded.
     const uint32_t predindex = mmadjacencylist_.pop();

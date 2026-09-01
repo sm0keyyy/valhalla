@@ -246,6 +246,22 @@ public:
     return file_name;
   }
 
+  // CarVitals fork (I/O-F2): apply a reclaim advice to this mapping after a
+  // memory-heavy request. For a read-only MAP_SHARED file mapping all the
+  // reclaim hints are non-destructive — pages re-fault from the file on next
+  // access. MADV_DONTNEED frees immediately (next access always re-faults);
+  // MADV_COLD / MADV_PAGEOUT mark pages for reclaim under pressure but keep them
+  // while RAM is free (cheaper back-to-back access). Raw madvise (not
+  // posix_madvise) — POSIX_MADV_DONTNEED is a no-op on Linux, and COLD/PAGEOUT
+  // are Linux-only.
+  void reclaim(int advice) {
+#if !defined(_WIN32)
+    if (ptr) {
+      ::madvise(ptr, count * sizeof(T), advice);
+    }
+#endif
+  }
+
 protected:
   void* ptr;
   size_t count;
@@ -655,7 +671,8 @@ struct tar {
   std::string tar_file;
   mem_map<char> mm;
 
-  tar(const std::string& tar_file, bool readonly = true) : tar_file(tar_file) {
+  tar(const std::string& tar_file, bool readonly = true, int advice = POSIX_MADV_NORMAL)
+      : tar_file(tar_file) {
     // get the file size
     struct stat s;
     if (stat(tar_file.c_str(), &s))
@@ -667,7 +684,13 @@ struct tar {
     }
 
     // map the file
-    mm.map(tar_file, s.st_size, POSIX_MADV_NORMAL, readonly);
+    mm.map(tar_file, s.st_size, advice, readonly);
+  }
+
+  // CarVitals fork (I/O-F2): apply a reclaim advice to the archive mapping. See
+  // mem_map::reclaim (MADV_DONTNEED / MADV_COLD / MADV_PAGEOUT).
+  void reclaim(int advice) {
+    mm.reclaim(advice);
   }
 
   // Callback per entry: (name, data_ptr, size). Return true to continue, false to stop.

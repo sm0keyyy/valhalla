@@ -57,3 +57,9 @@ wheelhouse
 proto/typescript/src
 proto/python/src
 proto/typescript/valhallajs-proto-*
+
+# shared autoresearch layout
+/dijkstras/
+/frozen/
+/graphreader/
+/isochrone/

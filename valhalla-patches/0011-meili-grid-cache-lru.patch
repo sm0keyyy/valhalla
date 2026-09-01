@@ -1,0 +1,93 @@
+diff --git a/src/meili/candidate_search.cc b/src/meili/candidate_search.cc
+index 0ae80346e..52f4584f9 100644
+--- a/src/meili/candidate_search.cc
++++ b/src/meili/candidate_search.cc
+@@ -1,4 +1,6 @@
+ #include "meili/candidate_search.h"
++
++#include <cstdlib>
+ #include "baldr/tilehierarchy.h"
+ #include "meili/geometry_helpers.h"
+ 
+@@ -198,10 +200,20 @@ inline const CandidateGridQuery::grid_t*
+ CandidateGridQuery::GetGrid(const int32_t bin_id,
+                             const Tiles<PointLL>& tiles,
+                             const Tiles<PointLL>& bins) const {
++  // CarVitals 0011: LRU cap on the grid cache (env VALHALLA_MEILI_GRID_LRU,
++  // max cached bins; 0/unset = stock unbounded-until-factory-wipe behavior).
++  static const uint32_t kGridLruCap = []() -> uint32_t {
++    const char* e = std::getenv("VALHALLA_MEILI_GRID_LRU");
++    return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
++  }();
++
+   // Check if the bin is in the cache
+   const auto it = grid_cache_.find(bin_id);
+   if (it != grid_cache_.end()) {
+-    return &(it->second);
++    if (kGridLruCap) {
++      grid_lru_.splice(grid_lru_.begin(), grid_lru_, it->second.second);
++    }
++    return &(it->second.first);
+   }
+ 
+   // Not in the cache. Get the tile and Index the bin within the tile.
+@@ -220,10 +232,20 @@ CandidateGridQuery::GetGrid(const int32_t bin_id,
+   int32_t bin_index = (bin_row * ndiv) + bin_col;
+ 
+   // Insert the bin into the cache and index the bin
++  grid_lru_.push_front(bin_id);
+   const auto inserted =
+-      grid_cache_.emplace(bin_id, grid_t(tile->BoundingBox(), cell_width_, cell_height_));
+-  IndexBin(tile, bin_index, reader_, inserted.first->second);
+-  return &(inserted.first->second);
++      grid_cache_.emplace(std::piecewise_construct, std::forward_as_tuple(bin_id),
++                          std::forward_as_tuple(
++                              std::piecewise_construct,
++                              std::forward_as_tuple(tile->BoundingBox(), cell_width_, cell_height_),
++                              std::forward_as_tuple(grid_lru_.begin())));
++  IndexBin(tile, bin_index, reader_, inserted.first->second.first);
++  // CarVitals 0011: evict least-recently-used bins past the cap.
++  while (kGridLruCap && grid_cache_.size() > kGridLruCap && !grid_lru_.empty()) {
++    grid_cache_.erase(grid_lru_.back());
++    grid_lru_.pop_back();
++  }
++  return &(inserted.first->second.first);
+ }
+ 
+ std::unordered_set<baldr::GraphId>
+diff --git a/valhalla/meili/candidate_search.h b/valhalla/meili/candidate_search.h
+index 2ba75c022..92b752dc7 100644
+--- a/valhalla/meili/candidate_search.h
++++ b/valhalla/meili/candidate_search.h
+@@ -11,6 +11,7 @@
+ #include <valhalla/sif/dynamiccost.h>
+ 
+ #include <cmath>
++#include <list>
+ 
+ namespace valhalla {
+ namespace meili {
+@@ -61,6 +62,7 @@ public:
+ 
+   void Clear() {
+     grid_cache_.clear();
++    grid_lru_.clear();
+   }
+ 
+   std::unordered_set<baldr::GraphId> RangeQuery(const midgard::AABB2<midgard::PointLL>& range) const;
+@@ -77,8 +79,13 @@ private:
+   float cell_width_;
+   float cell_height_;
+ 
+-  // Grid cache - cached per "bin" within a graph tile
+-  mutable std::unordered_map<int32_t, grid_t> grid_cache_;
++  // Grid cache - cached per "bin" within a graph tile.
++  // CarVitals 0011: value pairs the grid with its LRU-list position so the cache
++  // can evict least-recently-used bins instead of the factory's all-or-nothing
++  // wipe (unbounded growth under geographically-diverse map-match traffic).
++  // Cap via env VALHALLA_MEILI_GRID_LRU (max bins; 0/unset = stock behavior).
++  mutable std::unordered_map<int32_t, std::pair<grid_t, std::list<int32_t>::iterator>> grid_cache_;
++  mutable std::list<int32_t> grid_lru_;
+ 
+   baldr::GraphReader& reader_;
+ };

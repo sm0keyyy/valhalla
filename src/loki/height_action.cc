@@ -1,5 +1,6 @@
 #include "loki/worker.h"
 #include "midgard/encoded.h"
+#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
 #include "proto_conversions.h"
 #include "tyr/serializers.h"
 
@@ -72,9 +73,19 @@ std::string loki_worker_t::height(Api& request) {
   // time this whole method and save that statistic
   auto _ = measure_scope_time(request);
 
-  auto shape = init_height(request);
+  std::vector<PointLL> shape;
+  {
+    midgard::instr::Span _s("height.parse"); // shape decode + optional resample
+    shape = init_height(request);
+  }
+  midgard::instr::counter("height.points", static_cast<double>(shape.size()));
+
   // get the elevation of each posting
-  std::vector<double> heights = sample.get_all(shape);
+  std::vector<double> heights;
+  {
+    midgard::instr::Span _s("height.sample"); // DEM tile lookup + bilinear interp
+    heights = sample.get_all(shape);
+  }
 
   // get the distances between the postings if desired
   std::vector<double> ranges;
@@ -86,6 +97,7 @@ std::string loki_worker_t::height(Api& request) {
     }
   }
 
+  midgard::instr::Span _s("height.serialize"); // format height/range array
   return tyr::serializeHeight(request, heights, ranges);
 }
 } // namespace loki

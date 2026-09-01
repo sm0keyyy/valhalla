@@ -11,6 +11,7 @@
 #include <valhalla/sif/dynamiccost.h>
 
 #include <cmath>
+#include <list>
 
 namespace valhalla {
 namespace meili {
@@ -61,6 +62,7 @@ public:
 
   void Clear() {
     grid_cache_.clear();
+    grid_lru_.clear();
   }
 
   std::unordered_set<baldr::GraphId> RangeQuery(const midgard::AABB2<midgard::PointLL>& range) const;
@@ -77,8 +79,13 @@ private:
   float cell_width_;
   float cell_height_;
 
-  // Grid cache - cached per "bin" within a graph tile
-  mutable std::unordered_map<int32_t, grid_t> grid_cache_;
+  // Grid cache - cached per "bin" within a graph tile.
+  // CarVitals 0011: value pairs the grid with its LRU-list position so the cache
+  // can evict least-recently-used bins instead of the factory's all-or-nothing
+  // wipe (unbounded growth under geographically-diverse map-match traffic).
+  // Cap via env VALHALLA_MEILI_GRID_LRU (max bins; 0/unset = stock behavior).
+  mutable std::unordered_map<int32_t, std::pair<grid_t, std::list<int32_t>::iterator>> grid_cache_;
+  mutable std::list<int32_t> grid_lru_;
 
   baldr::GraphReader& reader_;
 };

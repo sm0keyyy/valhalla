@@ -54,6 +54,27 @@ void loki_worker_t::init_isochrones(Api& request) {
   }
 
   parse_costing(request);
+
+  // CarVitals 0010: fuel contours (gallons) need the fuel costing to be active —
+  // the gallons→grid conversion uses its fuel_scale. Validate the SCALED value
+  // against the time limit so a bad scale can't request an unbounded expansion
+  // (the historical 34 GB OOM class).
+  for (auto& contour : options.contours()) {
+    if (!contour.has_fuel_case()) {
+      continue;
+    }
+    auto costing_itr = options.costings().find(options.costing_type());
+    const bool fuel_ok = costing_itr != options.costings().end() &&
+                         costing_itr->second.options().fuel_cost() &&
+                         costing_itr->second.options().fuel_scale() > 0.0f;
+    if (!fuel_ok) {
+      throw valhalla_exception_t{151, " fuel contours require costing_options with fuel_cost=true and fuel_scale>0"};
+    }
+    const float scaled_min = contour.fuel() * costing_itr->second.options().fuel_scale() / 60.0f;
+    if (!(scaled_min > 0.0f) || scaled_min > max_contour_min) {
+      throw valhalla_exception_t{151, std::to_string(max_contour_min)};
+    }
+  }
 }
 
 void loki_worker_t::isochrones(Api& request) {

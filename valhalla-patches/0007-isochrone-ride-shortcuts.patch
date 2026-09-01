@@ -1,0 +1,60 @@
+diff --git a/src/thor/dijkstras.cc b/src/thor/dijkstras.cc
+index 7c7ffb705..715863972 100644
+--- a/src/thor/dijkstras.cc
++++ b/src/thor/dijkstras.cc
+@@ -36,6 +36,18 @@ static const uint32_t kIsoHierGateLevel = []() -> uint32_t {
+   return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 2u;
+ }();
+ 
++// CarVitals isochrone shortcut-riding (fork patch 0007): beyond this path-distance
++// from origin (meters), the forward Dijkstra RIDES shortcut edges (collapsing a
++// long highway run into a single settled label) and SUPPRESSES the underlying
++// edges that shortcut supersedes — instead of enumerating every level-0/1 edge.
++// The isochrone has no opposing search, so unlike bidirectional A* there is
++// nothing to synchronize: the ride decision is a pure local distance gate. Cuts
++// the settled-edge working set on tank-scale isochrones. 0 = upstream (off).
++static const uint32_t kIsoShortcutDistM = []() -> uint32_t {
++  const char* e = std::getenv("VALHALLA_ISO_SHORTCUT_DIST_M");
++  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
++}();
++
+ // Default constructor
+ Dijkstras::Dijkstras(const boost::property_tree::ptree& config)
+     : mode_(travel_mode_t::kDrive), access_mode_(kAutoAccess),
+@@ -148,12 +160,31 @@ void Dijkstras::ExpandInner(baldr::GraphReader& graphreader,
+   GraphId edgeid = {node.tileid(), node.level(), nodeinfo->edge_index()};
+   EdgeStatusInfo* es = edgestatus_.GetPtr(edgeid, tile, pred.path_id());
+   const DirectedEdge* directededge = tile->directededge(edgeid);
++  // Per-node shortcut mask (CarVitals 0007): set when we ride a shortcut so we
++  // can suppress the regular edges it supersedes. A shortcut and the edges it
++  // supersedes leave the same node, so node-local scope is sufficient.
++  uint32_t shortcuts = 0;
+   for (uint32_t i = 0; i < nodeinfo->edge_count(); ++i, ++directededge, ++edgeid, ++es) {
+-    // Skip this edge if permanently labeled (best path already found to this
+-    // directed edge). skip shortcuts or if no access is allowed to this edge
+-    // (based on the costing method) or if a complex restriction exists for
+-    // this path.
+-    if (directededge->is_shortcut() || es->set() == EdgeSet::kPermanent ||
++    // Suppress regular edges superseded by a shortcut we're riding past the
++    // threshold (CarVitals 0007).
++    if (shortcuts & directededge->superseded()) {
++      continue;
++    }
++    // Shortcut handling (CarVitals 0007): upstream always skips shortcuts. Past
++    // kIsoShortcutDistM from origin we RIDE the shortcut and record its mask so
++    // the superseded underlying edges (above) are suppressed; otherwise fall back
++    // to upstream behavior (skip the shortcut, expand the underlying edges).
++    if (directededge->is_shortcut()) {
++      if (kIsoShortcutDistM && pred.path_distance() > kIsoShortcutDistM) {
++        shortcuts |= directededge->shortcut();
++        // fall through and settle this shortcut edge normally
++      } else {
++        continue;
++      }
++    }
++    // Skip this edge if permanently labeled (best path already found) or if no
++    // access is allowed to this edge (based on the costing method).
++    if (es->set() == EdgeSet::kPermanent ||
+         !((FORWARD ? directededge->forwardaccess() : directededge->reverseaccess()) & access_mode_)) {
+       continue;
+     }

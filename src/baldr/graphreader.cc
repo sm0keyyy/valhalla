@@ -8,9 +8,11 @@
 
 #include <sys/stat.h>
 
+#include <cstdlib> // CarVitals fork (I/O-F1): getenv for tile-mmap advice
 #include <filesystem>
 #include <span>
 #include <string>
+#include <sys/mman.h> // CarVitals fork (I/O-F1): POSIX_MADV_RANDOM/SEQUENTIAL
 #include <utility>
 
 using namespace valhalla::midgard;
@@ -42,6 +44,13 @@ size_t load_tiles(valhalla::midgard::tar& tar,
       tiles.clear(); // just in case if somehow index.bin is not the first one
       tiles.reserve(entries.size());
       for (const auto& entry : entries) {
+        // CarVitals fork (R2-45): the index is trusted blindly upstream — an
+        // offset+size past the mmap end maps a pointer past EOF and SIGSEGVs on
+        // first access (a zeroed/corrupt index is the silent half of the R2-13
+        // outage chain). Skip entries that don't lie within the archive.
+        if (entry.offset + entry.size > tar.mm.size()) {
+          continue;
+        }
         tiles.emplace(std::piecewise_construct, std::forward_as_tuple(entry.tile_id),
                       std::forward_as_tuple(const_cast<char*>(tar.mm.get() + entry.offset),
                                             entry.size));
@@ -84,7 +93,20 @@ GraphReader::tile_extract_t::tile_extract_t(const boost::property_tree::ptree& p
   // if you really meant to load it
   if (pt.get_optional<std::string>("tile_extract")) {
     try {
-      archive = std::make_shared<midgard::tar>(pt.get<std::string>("tile_extract"));
+      // CarVitals fork (I/O-F1): VALHALLA_TILE_MADV={random,sequential} advises
+      // the kernel on the tile_extract mmap. The wide-but-sparse isochrone fault
+      // pattern wastes readahead under the default NORMAL; MADV_RANDOM suppresses
+      // it to trim resident page cache (measure latency both ways). Default
+      // NORMAL = upstream behavior.
+      int tile_advice = POSIX_MADV_NORMAL;
+      if (const char* e = std::getenv("VALHALLA_TILE_MADV")) {
+        if (std::string(e) == "random") {
+          tile_advice = POSIX_MADV_RANDOM;
+        } else if (std::string(e) == "sequential") {
+          tile_advice = POSIX_MADV_SEQUENTIAL;
+        }
+      }
+      archive = std::make_shared<midgard::tar>(pt.get<std::string>("tile_extract"), true, tile_advice);
       auto corrupt_blocks = load_tiles(*archive, tiles);
       if (scan_tar) {
         checksum = 0;
@@ -131,6 +153,16 @@ GraphReader::tile_extract_t::tile_extract_t(const boost::property_tree::ptree& p
       LOG_WARN(e.what());
       LOG_WARN("Traffic tile extract could not be loaded");
     }
+  }
+}
+
+// CarVitals fork (I/O-F2): reclaim the tile_extract mmap's resident pages with
+// the given madvise advice. No-op without a tile_extract. The archive's pointee
+// tar is non-const through the shared_ptr even though tile_extract_ is
+// shared_ptr<const tile_extract_t>.
+void GraphReader::DropTileExtractPages(int advice) {
+  if (tile_extract_ && tile_extract_->archive) {
+    tile_extract_->archive->reclaim(advice);
   }
 }
 
@@ -217,9 +249,17 @@ graph_tile_ptr FlatTileCache::Get(const GraphId& graphid) const {
 
 // Puts a copy of a tile of into the cache.
 graph_tile_ptr FlatTileCache::Put(const GraphId& graphid, graph_tile_ptr tile, size_t size) {
-  // TODO: protect against crazy tileid?
+  // CarVitals fork (R2-45): a corrupt tile_extract index can yield an out-of-range
+  // tileid; get_offset() then returns cache_indices_.size() (one past the end) and
+  // the original unconditional write was a heap OOB (the source's own TODO). Bounds-
+  // check — return the tile uncached rather than corrupt memory. Get() already
+  // guards the read side symmetrically.
+  const auto offset = get_offset(graphid);
+  if (offset >= cache_indices_.size()) {
+    return tile;
+  }
   cache_size_ += size;
-  cache_indices_[get_offset(graphid)] = cache_.size();
+  cache_indices_[offset] = cache_.size();
   cache_.emplace_back(std::move(tile));
   return cache_.back();
 }

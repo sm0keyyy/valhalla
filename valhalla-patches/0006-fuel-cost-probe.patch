@@ -1,0 +1,104 @@
+diff --git a/proto/descriptors/options.proto b/proto/descriptors/options.proto
+index 7785dabc3..8af8c0bb8 100644
+--- a/proto/descriptors/options.proto
++++ b/proto/descriptors/options.proto
+@@ -358,6 +358,16 @@ message Costing {
+     oneof has_multimodal_start_end_max_distance {
+       uint32 multimodal_start_end_max_distance = 96;
+     }
++    // ── CarVitals fuel-cost (per-request; replaces VALHALLA_FUEL_* env-global) ──
++    // When fuel_cost is true, auto EdgeCost expands by GALLONS instead of time, so
++    // an isochrone over this costing is the fuel-reachable area (water/off-road
++    // excluded natively). Plain fields → default false/0 when absent (zero-impact
++    // on normal routing). gal/mi = a/v + b + grade_k·grade.
++    bool fuel_cost = 97;      // switch auto EdgeCost to expand by gallons
++    float fuel_a = 98;        // gal/hr (idle/time term, a/v)
++    float fuel_b = 99;        // gal/mi (rolling term)
++    float fuel_grade_k = 100; // gal/mi per +1% grade
++    float fuel_scale = 101;   // gallons→seconds-magnitude bridge (mpg × 51.43)
+   }
+ 
+   oneof has_options {
+diff --git a/src/sif/autocost.cc b/src/sif/autocost.cc
+index b45de5f60..e2da487b5 100644
+--- a/src/sif/autocost.cc
++++ b/src/sif/autocost.cc
+@@ -361,6 +361,13 @@ public:
+   float width_;  // Vehicle width in meters
+   float length_; // Vehicle length in meters
+   float weight_; // Vehicle weight in metric tons
++
++  // CarVitals fuel-cost (per-request via costing_options; default 0/false → stock)
++  bool fuel_cost_;     // when true, EdgeCost expands by gallons not seconds
++  float fuel_a_;       // gal/hr (idle/time term)
++  float fuel_b_;       // gal/mi (rolling term)
++  float fuel_grade_k_; // gal/mi per +1% grade
++  float fuel_scale_;   // gallons→seconds-magnitude bridge
+ };
+ 
+ // Constructor
+@@ -414,6 +421,13 @@ AutoCost::AutoCost(const Costing& costing, uint32_t access_mask)
+   width_ = costing_options.width();
+   length_ = costing_options.length();
+   weight_ = costing_options.weight();
++
++  // CarVitals fuel-cost coefficients (per-request; default 0/false → stock auto)
++  fuel_cost_ = costing_options.fuel_cost();
++  fuel_a_ = costing_options.fuel_a();
++  fuel_b_ = costing_options.fuel_b();
++  fuel_grade_k_ = costing_options.fuel_grade_k();
++  fuel_scale_ = costing_options.fuel_scale();
+ }
+ 
+ // Check if access is allowed on the specified edge.
+@@ -505,6 +519,23 @@ Cost AutoCost::EdgeCost(const baldr::DirectedEdge* edge,
+ 
+   auto final_speed = std::min(edge_speed, top_speed_);
+ 
++  // CarVitals fuel-cost (per-request): expand by gallons (a/v + b + grade_k·grade)
++  // over per-edge speed + grade. Both Cost fields = scaled gallons so the Dijkstra
++  // orders by fuel AND the iso grid records it (contour by gallons via the scaled
++  // {time} threshold); path_distance stays real meters so the hierarchy-limit gate
++  // (0001) is unaffected. Road-class/surface/density terms extend this same sum.
++  if (fuel_cost_) {
++    const float length_mi = edge->length() * kMilePerMeter;
++    const float speed_mph = std::max(1.0f, static_cast<float>(final_speed) * kMilePerKm);
++    // Canonical Valhalla grade decode: (weighted_grade - 6.0)/0.6 (directededge.cc:647)
++    const float grade_pct = (static_cast<float>(edge->weighted_grade()) - 6.0f) / 0.6f;
++    float gal_per_mi = fuel_a_ / speed_mph + fuel_b_ + fuel_grade_k_ * grade_pct;
++    if (gal_per_mi < 0.0f)
++      gal_per_mi = 0.0f;
++    const float fuel_secs = length_mi * gal_per_mi * fuel_scale_;
++    return Cost(fuel_secs, fuel_secs);
++  }
++
+   float sec = edge->length() * kSpeedFactor[final_speed];
+ 
+   if (shortest_) {
+@@ -571,6 +602,10 @@ Cost AutoCost::TransitionCost(const baldr::DirectedEdge* edge,
+                               const EdgeLabel& pred,
+                               const graph_tile_ptr& /*tile*/,
+                               const std::function<LimitedGraphReader()>& /*reader_getter*/) const {
++  // CarVitals fuel-cost: zero transitions so the metric is pure rolling fuel
++  // (turns burn negligible fuel; keeps secs aligned with the gallon contour).
++  if (fuel_cost_)
++    return {};
+   // Get the transition cost for country crossing, ferry, gate, toll booth,
+   // destination only, alley, maneuver penalty
+   uint32_t idx = pred.opp_local_idx();
+@@ -721,6 +756,15 @@ void ParseAutoCostOptions(const rapidjson::Document& doc,
+   JSON_PBF_RANGED_DEFAULT(co, kProbabilityRange, json, "/restriction_probability",
+                           restriction_probability, warnings);
+   JSON_PBF_RANGED_DEFAULT(co, kVehicleSpeedRange, json, "/top_speed", top_speed, warnings);
++
++  // CarVitals fuel-cost (per-request). fuel_cost is a plain bool → _V2 macro; the
++  // floats are unbounded model coefficients → direct rapidjson::get with the proto
++  // value as fallback (so a PBF-provided value survives a JSON omission).
++  JSON_PBF_DEFAULT_V2(co, false, json, "/fuel_cost", fuel_cost);
++  co->set_fuel_a(rapidjson::get<float>(json, "/fuel_a", co->fuel_a()));
++  co->set_fuel_b(rapidjson::get<float>(json, "/fuel_b", co->fuel_b()));
++  co->set_fuel_grade_k(rapidjson::get<float>(json, "/fuel_grade_k", co->fuel_grade_k()));
++  co->set_fuel_scale(rapidjson::get<float>(json, "/fuel_scale", co->fuel_scale()));
+ }
+ 
+ cost_ptr_t CreateAutoCost(const Costing& costing_options) {

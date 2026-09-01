@@ -1,0 +1,181 @@
+diff --git a/src/baldr/graphreader.cc b/src/baldr/graphreader.cc
+index 964ab64ee..42df5e728 100644
+--- a/src/baldr/graphreader.cc
++++ b/src/baldr/graphreader.cc
+@@ -8,9 +8,11 @@
+ 
+ #include <sys/stat.h>
+ 
++#include <cstdlib> // CarVitals fork (I/O-F1): getenv for tile-mmap advice
+ #include <filesystem>
+ #include <span>
+ #include <string>
++#include <sys/mman.h> // CarVitals fork (I/O-F1): POSIX_MADV_RANDOM/SEQUENTIAL
+ #include <utility>
+ 
+ using namespace valhalla::midgard;
+@@ -84,7 +86,20 @@ GraphReader::tile_extract_t::tile_extract_t(const boost::property_tree::ptree& p
+   // if you really meant to load it
+   if (pt.get_optional<std::string>("tile_extract")) {
+     try {
+-      archive = std::make_shared<midgard::tar>(pt.get<std::string>("tile_extract"));
++      // CarVitals fork (I/O-F1): VALHALLA_TILE_MADV={random,sequential} advises
++      // the kernel on the tile_extract mmap. The wide-but-sparse isochrone fault
++      // pattern wastes readahead under the default NORMAL; MADV_RANDOM suppresses
++      // it to trim resident page cache (measure latency both ways). Default
++      // NORMAL = upstream behavior.
++      int tile_advice = POSIX_MADV_NORMAL;
++      if (const char* e = std::getenv("VALHALLA_TILE_MADV")) {
++        if (std::string(e) == "random") {
++          tile_advice = POSIX_MADV_RANDOM;
++        } else if (std::string(e) == "sequential") {
++          tile_advice = POSIX_MADV_SEQUENTIAL;
++        }
++      }
++      archive = std::make_shared<midgard::tar>(pt.get<std::string>("tile_extract"), true, tile_advice);
+       auto corrupt_blocks = load_tiles(*archive, tiles);
+       if (scan_tar) {
+         checksum = 0;
+@@ -134,6 +149,16 @@ GraphReader::tile_extract_t::tile_extract_t(const boost::property_tree::ptree& p
+   }
+ }
+ 
++// CarVitals fork (I/O-F2): reclaim the tile_extract mmap's resident pages with
++// the given madvise advice. No-op without a tile_extract. The archive's pointee
++// tar is non-const through the shared_ptr even though tile_extract_ is
++// shared_ptr<const tile_extract_t>.
++void GraphReader::DropTileExtractPages(int advice) {
++  if (tile_extract_ && tile_extract_->archive) {
++    tile_extract_->archive->reclaim(advice);
++  }
++}
++
+ void GraphReader::load_remote_tar_offsets() {
+   // get the tar header of the first file so we know with which range to download index.bin
+   auto first_file_resp =
+diff --git a/src/thor/worker.cc b/src/thor/worker.cc
+index c529f873c..5709116ba 100644
+--- a/src/thor/worker.cc
++++ b/src/thor/worker.cc
+@@ -4,11 +4,22 @@
+ 
+ #include <boost/property_tree/ptree.hpp>
+ 
++#include <sys/mman.h> // CarVitals fork (I/O-F2): MADV_DONTNEED / COLD / PAGEOUT
++
++#include <cstdlib> // CarVitals fork (I/O-F2): getenv for the tile-reclaim gate
+ #include <functional>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
+ 
++// Linux added MADV_COLD/PAGEOUT in 5.4; guard for older build headers.
++#ifndef MADV_COLD
++#define MADV_COLD 20
++#endif
++#ifndef MADV_PAGEOUT
++#define MADV_PAGEOUT 21
++#endif
++
+ using namespace valhalla;
+ using namespace valhalla::midgard;
+ using namespace valhalla::baldr;
+@@ -364,6 +375,29 @@ void thor_worker_t::cleanup() {
+   isochrone_gen.Clear();
+   centroid_gen.Clear();
+   matcher_factory.ClearFullCache();
++  // CarVitals fork (I/O-F2): return the tile_extract page cache to the kernel
++  // after the request so settled RSS falls back toward baseline (RAM-heavy
++  // single-user isochrone workload). VALHALLA_TILE_RECLAIM mode (default off):
++  //   dontneed | 1 → free now, next request re-faults the whole working set;
++  //   cold          → mark inactive, reclaimed only under pressure (cheaper
++  //                   back-to-back access);
++  //   pageout       → actively reclaim now via the normal reclaim path.
++  static const int kReclaimAdvice = []() -> int {
++    const char* e = std::getenv("VALHALLA_TILE_RECLAIM");
++    if (!e)
++      return -1;
++    const std::string m(e);
++    if (m == "dontneed" || m == "1")
++      return MADV_DONTNEED;
++    if (m == "cold")
++      return MADV_COLD;
++    if (m == "pageout")
++      return MADV_PAGEOUT;
++    return -1;
++  }();
++  if (kReclaimAdvice >= 0) {
++    reader->DropTileExtractPages(kReclaimAdvice);
++  }
+   if (reader->OverCommitted()) {
+     reader->Trim();
+   }
+diff --git a/valhalla/baldr/graphreader.h b/valhalla/baldr/graphreader.h
+index 748e2ba84..5c7dbf895 100644
+--- a/valhalla/baldr/graphreader.h
++++ b/valhalla/baldr/graphreader.h
+@@ -539,6 +539,12 @@ public:
+     return cache_->OverCommitted();
+   }
+ 
++  // CarVitals fork (I/O-F2): advise the kernel to reclaim the resident pages of
++  // the tile_extract mmap (advice = MADV_DONTNEED / MADV_COLD / MADV_PAGEOUT)
++  // after a memory-heavy request, instead of waiting for natural reclaim. No-op
++  // unless a tile_extract is in use. Read-only shared map → safe; re-faults.
++  void DropTileExtractPages(int advice);
++
+   /**
+    * Convenience method to get an opposing directed edge.
+    * @param  edgeid  Graph Id of the directed edge.
+diff --git a/valhalla/midgard/sequence.h b/valhalla/midgard/sequence.h
+index 88ce64b8c..cadb872ca 100644
+--- a/valhalla/midgard/sequence.h
++++ b/valhalla/midgard/sequence.h
+@@ -246,6 +246,22 @@ public:
+     return file_name;
+   }
+ 
++  // CarVitals fork (I/O-F2): apply a reclaim advice to this mapping after a
++  // memory-heavy request. For a read-only MAP_SHARED file mapping all the
++  // reclaim hints are non-destructive — pages re-fault from the file on next
++  // access. MADV_DONTNEED frees immediately (next access always re-faults);
++  // MADV_COLD / MADV_PAGEOUT mark pages for reclaim under pressure but keep them
++  // while RAM is free (cheaper back-to-back access). Raw madvise (not
++  // posix_madvise) — POSIX_MADV_DONTNEED is a no-op on Linux, and COLD/PAGEOUT
++  // are Linux-only.
++  void reclaim(int advice) {
++#if !defined(_WIN32)
++    if (ptr) {
++      ::madvise(ptr, count * sizeof(T), advice);
++    }
++#endif
++  }
++
+ protected:
+   void* ptr;
+   size_t count;
+@@ -655,7 +671,8 @@ struct tar {
+   std::string tar_file;
+   mem_map<char> mm;
+ 
+-  tar(const std::string& tar_file, bool readonly = true) : tar_file(tar_file) {
++  tar(const std::string& tar_file, bool readonly = true, int advice = POSIX_MADV_NORMAL)
++      : tar_file(tar_file) {
+     // get the file size
+     struct stat s;
+     if (stat(tar_file.c_str(), &s))
+@@ -667,7 +684,13 @@ struct tar {
+     }
+ 
+     // map the file
+-    mm.map(tar_file, s.st_size, POSIX_MADV_NORMAL, readonly);
++    mm.map(tar_file, s.st_size, advice, readonly);
++  }
++
++  // CarVitals fork (I/O-F2): apply a reclaim advice to the archive mapping. See
++  // mem_map::reclaim (MADV_DONTNEED / MADV_COLD / MADV_PAGEOUT).
++  void reclaim(int advice) {
++    mm.reclaim(advice);
+   }
+ 
+   // Callback per entry: (name, data_ptr, size). Return true to continue, false to stop.

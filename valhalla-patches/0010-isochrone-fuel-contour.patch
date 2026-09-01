@@ -1,0 +1,143 @@
+diff --git a/src/loki/isochrone_action.cc b/src/loki/isochrone_action.cc
+index 19ecd394a..af02c1fc2 100644
+--- a/src/loki/isochrone_action.cc
++++ b/src/loki/isochrone_action.cc
+@@ -54,6 +54,27 @@ void loki_worker_t::init_isochrones(Api& request) {
+   }
+ 
+   parse_costing(request);
++
++  // CarVitals 0010: fuel contours (gallons) need the fuel costing to be active —
++  // the gallons→grid conversion uses its fuel_scale. Validate the SCALED value
++  // against the time limit so a bad scale can't request an unbounded expansion
++  // (the historical 34 GB OOM class).
++  for (auto& contour : options.contours()) {
++    if (!contour.has_fuel_case()) {
++      continue;
++    }
++    auto costing_itr = options.costings().find(options.costing_type());
++    const bool fuel_ok = costing_itr != options.costings().end() &&
++                         costing_itr->second.options().fuel_cost() &&
++                         costing_itr->second.options().fuel_scale() > 0.0f;
++    if (!fuel_ok) {
++      throw valhalla_exception_t{151, " fuel contours require costing_options with fuel_cost=true and fuel_scale>0"};
++    }
++    const float scaled_min = contour.fuel() * costing_itr->second.options().fuel_scale() / 60.0f;
++    if (!(scaled_min > 0.0f) || scaled_min > max_contour_min) {
++      throw valhalla_exception_t{151, std::to_string(max_contour_min)};
++    }
++  }
+ }
+ 
+ void loki_worker_t::isochrones(Api& request) {
+diff --git a/src/thor/isochrone_action.cc b/src/thor/isochrone_action.cc
+index ccabf89c2..01d105ae1 100644
+--- a/src/thor/isochrone_action.cc
++++ b/src/thor/isochrone_action.cc
+@@ -26,6 +26,13 @@ std::string thor_worker_t::isochrones(Api& request) {
+     if (contour.has_distance_case()) {
+       intervals.emplace_back(1, contour.distance(), "distance", contour.color());
+     }
++    // CarVitals 0010: fuel contour rides the time dimension of the grid — the fuel
++    // costing writes scaled gallons there. gallons × fuel_scale / 60 = grid minutes.
++    // Validated in loki (fuel costing active, scale > 0, under the time limit).
++    if (contour.has_fuel_case()) {
++      const auto& co = options.costings().find(options.costing_type())->second.options();
++      intervals.emplace_back(0, contour.fuel() * co.fuel_scale() / 60.0f, "fuel", contour.color());
++    }
+   }
+ 
+   // If no generalization is requested an optimal factor is computed (based on the isotile grid size).
+diff --git a/src/tyr/isochrone_serializer.cc b/src/tyr/isochrone_serializer.cc
+index d95db767b..7332e3bd0 100644
+--- a/src/tyr/isochrone_serializer.cc
++++ b/src/tyr/isochrone_serializer.cc
+@@ -414,7 +414,16 @@ std::string serializeIsochroneJson(Api& request,
+       writer("fill", hex);          // geojson.io polys
+       writer("fillOpacity", .33f);  // leaflet polys
+       writer("color", hex);         // lines
+-      writer("contour", std::get<1>(interval));
++      // CarVitals 0010: fuel intervals carry grid units internally; echo GALLONS
++      // to the client (round-trip of the requested {fuel: G}).
++      if (std::get<2>(interval) == "fuel") {
++        const auto& co = request.options().costings().find(request.options().costing_type())->second.options();
++        writer.set_precision(3);
++        writer("contour", std::get<1>(interval) * 60.0f / co.fuel_scale());
++        writer.set_precision(2);
++      } else {
++        writer("contour", std::get<1>(interval));
++      }
+       writer("metric", std::get<2>(interval));
+       writer.end_object(); // properties
+ 
+diff --git a/src/worker.cc b/src/worker.cc
+index 6e2d2101d..9da73b26e 100644
+--- a/src/worker.cc
++++ b/src/worker.cc
+@@ -500,6 +500,8 @@ void parse_contours(const rapidjson::Document& doc,
+       // Grab contour time and distance
+       auto t = rapidjson::get_optional<float>(json_contour, "/time");
+       auto d = rapidjson::get_optional<float>(json_contour, "/distance");
++      // CarVitals 0010: fuel contour in gallons
++      auto f = rapidjson::get_optional<float>(json_contour, "/fuel");
+ 
+       // Set contour time/distance
+       auto* contour = contours->Add();
+@@ -509,6 +511,9 @@ void parse_contours(const rapidjson::Document& doc,
+       if (d) {
+         contour->set_distance(*d);
+       }
++      if (f) {
++        contour->set_fuel(*f);
++      }
+ 
+       // If specified, grab and set contour color
+       auto color = rapidjson::get_optional<std::string>(json_contour, "/color");
+diff --git a/src/worker.cc b/src/worker.cc
+index 9da73b26e..4b1f805a2 100644
+--- a/src/worker.cc
++++ b/src/worker.cc
+@@ -524,8 +524,8 @@ void parse_contours(const rapidjson::Document& doc,
+   }
+ 
+   for (const auto& c : *contours) {
+-    // You need at least something
+-    if (!c.has_time_case() && !c.has_distance_case()) {
++    // You need at least something (CarVitals 0010: fuel counts)
++    if (!c.has_time_case() && !c.has_distance_case() && !c.has_fuel_case()) {
+       throw valhalla_exception_t{111};
+     }
+   }
+diff --git a/src/thor/isochrone.cc b/src/thor/isochrone.cc
+index c6442d75d..7992adb04 100644
+--- a/src/thor/isochrone.cc
++++ b/src/thor/isochrone.cc
+@@ -72,6 +72,28 @@ void Isochrone::ConstructIsoTile(const bool multimodal,
+   bool has_time = max_time_itr->has_time_case();
+   auto max_minutes =
+       has_time ? max_time_itr->time() + METRIC_PADDING : std::numeric_limits<float>::min();
++  // CarVitals 0010: fuel contours ride the time dimension as scaled gallons —
++  // they must size the grid + termination budget exactly like the equivalent
++  // {time} request, or the expansion terminates immediately (empty contours).
++  {
++    float fuel_scale = 0.0f;
++    auto costing_itr = api.options().costings().find(api.options().costing_type());
++    if (costing_itr != api.options().costings().end() &&
++        costing_itr->second.options().fuel_cost()) {
++      fuel_scale = costing_itr->second.options().fuel_scale();
++    }
++    if (fuel_scale > 0.0f) {
++      for (const auto& contour : api.options().contours()) {
++        if (contour.has_fuel_case()) {
++          const float fuel_min = contour.fuel() * fuel_scale / 60.0f + METRIC_PADDING;
++          if (!has_time || fuel_min > max_minutes) {
++            has_time = true;
++            max_minutes = fuel_min;
++          }
++        }
++      }
++    }
++  }
+   auto max_dist_itr =
+       std::max_element(api.options().contours().begin(), api.options().contours().end(),
+                        [](const auto& a, const auto& b) {

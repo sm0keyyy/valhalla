@@ -1,4 +1,5 @@
 #include "meili/match_result.h"
+#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
 #include "midgard/logging.h"
 #include "thor/worker.h"
 #include "tyr/serializers.h"
@@ -25,9 +26,13 @@ std::string thor_worker_t::trace_attributes(Api& request) {
   auto _ = measure_scope_time(request);
 
   // Parse request
-  adjust_locations(request);
-  parse_costing(request);
-  parse_measurements(request);
+  {
+    midgard::instr::Span _s("trace.parse");
+    adjust_locations(request);
+    parse_costing(request);
+    parse_measurements(request);
+  }
+  midgard::instr::counter("trace.points", static_cast<double>(request.options().shape_size()));
   const Options options = request.options(); // copy `options` to have them as a backup for a fallback
   controller = AttributesController(options, true);
 
@@ -40,7 +45,9 @@ std::string thor_worker_t::trace_attributes(Api& request) {
 
   std::vector<std::tuple<float, float, std::vector<meili::MatchResult>>> map_match_results;
 
-  switch (options.shape_match()) {
+  {
+    midgard::instr::Span _s("trace.match"); // meili Viterbi map-snap (or edge-walk)
+    switch (options.shape_match()) {
     // If the exact points from a prior route that was run against the Valhalla road network,
     // then we can traverse the exact shape to form a path by using edge-walking algorithm
     case ShapeMatch::edge_walk:
@@ -93,8 +100,10 @@ std::string thor_worker_t::trace_attributes(Api& request) {
     case ShapeMatch_INT_MIN_SENTINEL_DO_NOT_USE_:
     case ShapeMatch_INT_MAX_SENTINEL_DO_NOT_USE_:
       throw valhalla_exception_t{400, "Invalid shape_match value"};
-  }
+    }
+  } // trace.match
 
+  midgard::instr::Span _s("trace.serialize"); // build trip-leg attributes + encode
   return tyr::serializeTraceAttributes(request, controller, map_match_results);
 }
 

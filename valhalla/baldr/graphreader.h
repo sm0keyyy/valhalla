@@ -539,6 +539,12 @@ public:
     return cache_->OverCommitted();
   }
 
+  // CarVitals fork (I/O-F2): advise the kernel to reclaim the resident pages of
+  // the tile_extract mmap (advice = MADV_DONTNEED / MADV_COLD / MADV_PAGEOUT)
+  // after a memory-heavy request, instead of waiting for natural reclaim. No-op
+  // unless a tile_extract is in use. Read-only shared map → safe; re-faults.
+  void DropTileExtractPages(int advice);
+
   /**
    * Convenience method to get an opposing directed edge.
    * @param  edgeid  Graph Id of the directed edge.

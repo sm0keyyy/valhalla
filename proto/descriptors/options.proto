@@ -13,6 +13,13 @@ message Contour {
   oneof has_distance {
     float distance = 3; // kilometers
   }
+  // CarVitals 0010: first-class fuel contour (GALLONS). Requires the auto
+  // costing's fuel_cost=true + fuel_scale; the server converts gallons to
+  // grid units internally so clients never touch the seconds bridge (the
+  // historical 34 GB OOM class was client-side unit slips).
+  oneof has_fuel {
+    float fuel = 4;     // gallons
+  }
 }
 
 message Ring {
@@ -358,6 +365,28 @@ message Costing {
     oneof has_multimodal_start_end_max_distance {
       uint32 multimodal_start_end_max_distance = 96;
     }
+    // ── CarVitals fuel-cost (per-request; replaces VALHALLA_FUEL_* env-global) ──
+    // When fuel_cost is true, auto EdgeCost expands by GALLONS instead of time, so
+    // an isochrone over this costing is the fuel-reachable area (water/off-road
+    // excluded natively). Plain fields → default false/0 when absent (zero-impact
+    // on normal routing). gal/mi = a/v + b + grade_k·grade.
+    bool fuel_cost = 97;      // switch auto EdgeCost to expand by gallons
+    float fuel_a = 98;        // gal/hr (idle/time term, a/v)
+    float fuel_b = 99;        // gal/mi (rolling term)
+    float fuel_grade_k = 100; // gal/mi per +1% grade
+    float fuel_scale = 101;   // gallons→seconds-magnitude bridge (mpg × 51.43)
+    // ── CarVitals 0008: physics extension of the fuel scorer ──
+    // gal/mi = a/v + b + v_k·v + v2_k·v² + (grade_k + grade_v_k·v)·grade
+    //          + class_k[road_class] + rnd_k·roundabout      (per edge, clamped ≥ 0)
+    // transitions add max(0, dvp_k·max(Δv,0) + turn_k·turn) · len_mi(next edge)
+    // Defaults 0 → identical to the 0006 a/v+b field.
+    float fuel_v_k = 102;       // gal/mi per mph
+    float fuel_v2_k = 103;      // gal/mi per mph²
+    float fuel_grade_v_k = 104; // gal/mi per (%grade · mph)
+    float fuel_dvp_k = 105;     // gal/mi per mph of Δv⁺ onto a faster edge
+    float fuel_turn_k = 106;    // gal/mi added on turning transitions
+    float fuel_rnd_k = 107;     // gal/mi added on roundabout edges
+    repeated float fuel_class_k = 108; // per-RoadClass gal/mi offset (motorway..service_other)
   }
 
   oneof has_options {

@@ -1,0 +1,147 @@
+diff --git a/src/loki/height_action.cc b/src/loki/height_action.cc
+index d5169afab..e1724dd11 100644
+--- a/src/loki/height_action.cc
++++ b/src/loki/height_action.cc
+@@ -1,5 +1,6 @@
+ #include "loki/worker.h"
+ #include "midgard/encoded.h"
++#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
+ #include "proto_conversions.h"
+ #include "tyr/serializers.h"
+ 
+@@ -72,9 +73,19 @@ std::string loki_worker_t::height(Api& request) {
+   // time this whole method and save that statistic
+   auto _ = measure_scope_time(request);
+ 
+-  auto shape = init_height(request);
++  std::vector<PointLL> shape;
++  {
++    midgard::instr::Span _s("height.parse"); // shape decode + optional resample
++    shape = init_height(request);
++  }
++  midgard::instr::counter("height.points", static_cast<double>(shape.size()));
++
+   // get the elevation of each posting
+-  std::vector<double> heights = sample.get_all(shape);
++  std::vector<double> heights;
++  {
++    midgard::instr::Span _s("height.sample"); // DEM tile lookup + bilinear interp
++    heights = sample.get_all(shape);
++  }
+ 
+   // get the distances between the postings if desired
+   std::vector<double> ranges;
+@@ -86,6 +97,7 @@ std::string loki_worker_t::height(Api& request) {
+     }
+   }
+ 
++  midgard::instr::Span _s("height.serialize"); // format height/range array
+   return tyr::serializeHeight(request, heights, ranges);
+ }
+ } // namespace loki
+diff --git a/src/skadi/sample.cc b/src/skadi/sample.cc
+index 4de1652c6..2b161f052 100644
+--- a/src/skadi/sample.cc
++++ b/src/skadi/sample.cc
+@@ -11,10 +11,12 @@
+ #ifdef ENABLE_LZ4
+ #include <lz4frame.h>
+ #endif
++#include <sys/mman.h> // CarVitals fork (I/O-F3): POSIX_MADV_* for DEM advice
+ #include <sys/stat.h>
+ 
+ #include <cmath>
+ #include <cstddef>
++#include <cstdlib> // CarVitals fork (I/O-F3): getenv for DEM advice
+ #include <filesystem>
+ #include <future>
+ #include <list>
+@@ -37,6 +39,29 @@ constexpr int16_t NO_DATA_LOW = -16384;
+ constexpr size_t TILE_COUNT = 180 * 360;
+ constexpr int8_t UNPACKED_TILES_COUNT = 50;
+ 
++// CarVitals fork (I/O-F3): VALHALLA_ELEV_MADV={random,willneed,normal,sequential}
++// advises the DEM mmap. Upstream SEQUENTIAL is right for COMPRESSED tiles (one
++// linear inflate pass) but wrong for RAW tiles under the path-following bilinear
++// access pattern — RANDOM suppresses wasted readahead + drop-behind re-faults.
++// Default SEQUENTIAL = upstream behavior. Read once.
++inline int elev_madvice() {
++  static const int advice = []() -> int {
++    if (const char* e = std::getenv("VALHALLA_ELEV_MADV")) {
++      const std::string v(e);
++      if (v == "random")
++        return POSIX_MADV_RANDOM;
++      if (v == "willneed")
++        return POSIX_MADV_WILLNEED;
++      if (v == "normal")
++        return POSIX_MADV_NORMAL;
++      if (v == "sequential")
++        return POSIX_MADV_SEQUENTIAL;
++    }
++    return POSIX_MADV_SEQUENTIAL;
++  }();
++  return advice;
++}
++
+ // macro is faster than inline function for this...
+ #define out_of_range(v) v > NO_DATA_HIGH || v < NO_DATA_LOW
+ 
+@@ -79,7 +104,7 @@ public:
+       return false;
+     }
+     this->format = format;
+-    data.map(path, size, POSIX_MADV_SEQUENTIAL, true);
++    data.map(path, size, elev_madvice(), true);
+     return true;
+   }
+ 
+diff --git a/src/thor/trace_attributes_action.cc b/src/thor/trace_attributes_action.cc
+index b97f08a8d..98fcf69f5 100644
+--- a/src/thor/trace_attributes_action.cc
++++ b/src/thor/trace_attributes_action.cc
+@@ -1,4 +1,5 @@
+ #include "meili/match_result.h"
++#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
+ #include "midgard/logging.h"
+ #include "thor/worker.h"
+ #include "tyr/serializers.h"
+@@ -25,9 +26,13 @@ std::string thor_worker_t::trace_attributes(Api& request) {
+   auto _ = measure_scope_time(request);
+ 
+   // Parse request
+-  adjust_locations(request);
+-  parse_costing(request);
+-  parse_measurements(request);
++  {
++    midgard::instr::Span _s("trace.parse");
++    adjust_locations(request);
++    parse_costing(request);
++    parse_measurements(request);
++  }
++  midgard::instr::counter("trace.points", static_cast<double>(request.options().shape_size()));
+   const Options options = request.options(); // copy `options` to have them as a backup for a fallback
+   controller = AttributesController(options, true);
+ 
+@@ -40,7 +45,9 @@ std::string thor_worker_t::trace_attributes(Api& request) {
+ 
+   std::vector<std::tuple<float, float, std::vector<meili::MatchResult>>> map_match_results;
+ 
+-  switch (options.shape_match()) {
++  {
++    midgard::instr::Span _s("trace.match"); // meili Viterbi map-snap (or edge-walk)
++    switch (options.shape_match()) {
+     // If the exact points from a prior route that was run against the Valhalla road network,
+     // then we can traverse the exact shape to form a path by using edge-walking algorithm
+     case ShapeMatch::edge_walk:
+@@ -93,8 +100,10 @@ std::string thor_worker_t::trace_attributes(Api& request) {
+     case ShapeMatch_INT_MIN_SENTINEL_DO_NOT_USE_:
+     case ShapeMatch_INT_MAX_SENTINEL_DO_NOT_USE_:
+       throw valhalla_exception_t{400, "Invalid shape_match value"};
+-  }
++    }
++  } // trace.match
+ 
++  midgard::instr::Span _s("trace.serialize"); // build trip-leg attributes + encode
+   return tyr::serializeTraceAttributes(request, controller, map_match_results);
+ }
+ 

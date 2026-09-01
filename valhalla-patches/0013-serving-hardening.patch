@@ -1,0 +1,117 @@
+diff --git a/src/baldr/graphreader.cc b/src/baldr/graphreader.cc
+index 42df5e7..b2d4501 100644
+--- a/src/baldr/graphreader.cc
++++ b/src/baldr/graphreader.cc
+@@ -44,6 +44,13 @@ size_t load_tiles(valhalla::midgard::tar& tar,
+       tiles.clear(); // just in case if somehow index.bin is not the first one
+       tiles.reserve(entries.size());
+       for (const auto& entry : entries) {
++        // CarVitals fork (R2-45): the index is trusted blindly upstream — an
++        // offset+size past the mmap end maps a pointer past EOF and SIGSEGVs on
++        // first access (a zeroed/corrupt index is the silent half of the R2-13
++        // outage chain). Skip entries that don't lie within the archive.
++        if (entry.offset + entry.size > tar.mm.size()) {
++          continue;
++        }
+         tiles.emplace(std::piecewise_construct, std::forward_as_tuple(entry.tile_id),
+                       std::forward_as_tuple(const_cast<char*>(tar.mm.get() + entry.offset),
+                                             entry.size));
+@@ -242,9 +249,17 @@ graph_tile_ptr FlatTileCache::Get(const GraphId& graphid) const {
+ 
+ // Puts a copy of a tile of into the cache.
+ graph_tile_ptr FlatTileCache::Put(const GraphId& graphid, graph_tile_ptr tile, size_t size) {
+-  // TODO: protect against crazy tileid?
++  // CarVitals fork (R2-45): a corrupt tile_extract index can yield an out-of-range
++  // tileid; get_offset() then returns cache_indices_.size() (one past the end) and
++  // the original unconditional write was a heap OOB (the source's own TODO). Bounds-
++  // check — return the tile uncached rather than corrupt memory. Get() already
++  // guards the read side symmetrically.
++  const auto offset = get_offset(graphid);
++  if (offset >= cache_indices_.size()) {
++    return tile;
++  }
+   cache_size_ += size;
+-  cache_indices_[get_offset(graphid)] = cache_.size();
++  cache_indices_[offset] = cache_.size();
+   cache_.emplace_back(std::move(tile));
+   return cache_.back();
+ }
+diff --git a/src/loki/worker.cc b/src/loki/worker.cc
+index 25f1cfb..6daa483 100644
+--- a/src/loki/worker.cc
++++ b/src/loki/worker.cc
+@@ -125,6 +125,21 @@ void loki_worker_t::parse_costing(Api& api, bool allow_none) {
+     throw valhalla_exception_t{124};
+   }
+ 
++  // CarVitals fork (R2-2): the fuel EdgeCost scales gallons by fuel_scale; a
++  // fuel_cost=true request with fuel_scale<=0 yields zero/negative edge costs so
++  // the expansion never prunes → whole-graph (NA-wide) expansion, the OOM class,
++  // for ANY action (0010's guard only fires when a {fuel} contour is present).
++  // Reject it at the loki boundary regardless of action. ParseAutoCostOptions
++  // validates nothing upstream.
++  for (const auto& pair : options.costings()) {
++    const auto& co = pair.second.options();
++    if (co.fuel_cost() && !(co.fuel_scale() > 0.0f)) {
++      // Reuses 151 (400) with a custom message, matching the sibling 0010 fuel
++      // contour guard in isochrone_action.cc.
++      throw valhalla_exception_t{151, " fuel_cost=true requires fuel_scale>0"};
++    }
++  }
++
+   if (!allow_hard_exclusions) {
+     bool exclusion_detected = false;
+     for (auto& pair : options.costings()) {
+diff --git a/src/thor/isochrone.cc b/src/thor/isochrone.cc
+index 7992adb..b06647d 100644
+--- a/src/thor/isochrone.cc
++++ b/src/thor/isochrone.cc
+@@ -215,6 +215,16 @@ std::shared_ptr<const GriddedData<2>> Isochrone::Expand(const ExpansionType& exp
+   return isotile_;
+ }
+ 
++// CarVitals fork (R2-23): the base Clear() frees the adjacency list, edge status,
++// and edge labels but leaves isotile_ resident (a GriddedData grid fully committed
++// at construct — ~65 MB at tank scale, up to ~1 GB across 8 worker threads while
++// idle). Release it here. Safe: the serializer consumes the grid within the request
++// (thor/worker.cc), before cleanup() invokes Clear().
++void Isochrone::Clear() {
++  Dijkstras::Clear();
++  isotile_.reset();
++}
++
+ void Isochrone::UpdateIsoTileAlongSegment(const midgard::PointLL& from,
+                                           const midgard::PointLL& to,
+                                           float seconds,
+diff --git a/src/thor/worker.cc b/src/thor/worker.cc
+index 5709116..49ad170 100644
+--- a/src/thor/worker.cc
++++ b/src/thor/worker.cc
+@@ -375,6 +375,11 @@ void thor_worker_t::cleanup() {
+   isochrone_gen.Clear();
+   centroid_gen.Clear();
+   matcher_factory.ClearFullCache();
++  // CarVitals fork (R2-35): the matcher retains the last trace's full match state
++  // (up to 15k Measurements + candidate Locations + per-state LabelSets — tens of
++  // MB/thread) until the next request overwrites it; ClearFullCache() can't reach
++  // it. Release it now — serialization has completed by cleanup().
++  matcher.reset();
+   // CarVitals fork (I/O-F2): return the tile_extract page cache to the kernel
+   // after the request so settled RSS falls back toward baseline (RAM-heavy
+   // single-user isochrone workload). VALHALLA_TILE_RECLAIM mode (default off):
+diff --git a/valhalla/thor/isochrone.h b/valhalla/thor/isochrone.h
+index 042ffe6..1a92208 100644
+--- a/valhalla/thor/isochrone.h
++++ b/valhalla/thor/isochrone.h
+@@ -20,6 +20,11 @@ namespace thor {
+  */
+ class Isochrone : public Dijkstras {
+ public:
++  // CarVitals fork (R2-23): Dijkstras::Clear() frees labels/status/queue but not
++  // the isotile grid (a fully-committed shared_ptr member). Release it too so it
++  // doesn't sit resident per worker thread between requests.
++  void Clear() override;
++
+   /**
+    * Constructor.
+    * @param config A config object of key, value pairs

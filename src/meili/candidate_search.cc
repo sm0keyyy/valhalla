@@ -1,4 +1,6 @@
 #include "meili/candidate_search.h"
+
+#include <cstdlib>
 #include "baldr/tilehierarchy.h"
 #include "meili/geometry_helpers.h"
 
@@ -198,10 +200,20 @@ inline const CandidateGridQuery::grid_t*
 CandidateGridQuery::GetGrid(const int32_t bin_id,
                             const Tiles<PointLL>& tiles,
                             const Tiles<PointLL>& bins) const {
+  // CarVitals 0011: LRU cap on the grid cache (env VALHALLA_MEILI_GRID_LRU,
+  // max cached bins; 0/unset = stock unbounded-until-factory-wipe behavior).
+  static const uint32_t kGridLruCap = []() -> uint32_t {
+    const char* e = std::getenv("VALHALLA_MEILI_GRID_LRU");
+    return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 0u;
+  }();
+
   // Check if the bin is in the cache
   const auto it = grid_cache_.find(bin_id);
   if (it != grid_cache_.end()) {
-    return &(it->second);
+    if (kGridLruCap) {
+      grid_lru_.splice(grid_lru_.begin(), grid_lru_, it->second.second);
+    }
+    return &(it->second.first);
   }
 
   // Not in the cache. Get the tile and Index the bin within the tile.
@@ -220,10 +232,20 @@ CandidateGridQuery::GetGrid(const int32_t bin_id,
   int32_t bin_index = (bin_row * ndiv) + bin_col;
 
   // Insert the bin into the cache and index the bin
+  grid_lru_.push_front(bin_id);
   const auto inserted =
-      grid_cache_.emplace(bin_id, grid_t(tile->BoundingBox(), cell_width_, cell_height_));
-  IndexBin(tile, bin_index, reader_, inserted.first->second);
-  return &(inserted.first->second);
+      grid_cache_.emplace(std::piecewise_construct, std::forward_as_tuple(bin_id),
+                          std::forward_as_tuple(
+                              std::piecewise_construct,
+                              std::forward_as_tuple(tile->BoundingBox(), cell_width_, cell_height_),
+                              std::forward_as_tuple(grid_lru_.begin())));
+  IndexBin(tile, bin_index, reader_, inserted.first->second.first);
+  // CarVitals 0011: evict least-recently-used bins past the cap.
+  while (kGridLruCap && grid_cache_.size() > kGridLruCap && !grid_lru_.empty()) {
+    grid_cache_.erase(grid_lru_.back());
+    grid_lru_.pop_back();
+  }
+  return &(inserted.first->second.first);
 }
 
 std::unordered_set<baldr::GraphId>

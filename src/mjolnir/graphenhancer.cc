@@ -1281,6 +1281,15 @@ void enhance(const boost::property_tree::ptree& mjolnir_config,
         speed_assigner.UpdateSpeed(directededge, density, infer_turn_channels, end_node_code,
                                    end_node_state_code);
 
+        // CarVitals fork (R2-61): stamp the start node's relative density onto the
+        // directed edge. Upstream 3.7.0 sets density only on NodeInfo (~L1123) and
+        // on hierarchy/shortcut copies (levels 0/1) — so LOCAL (level-2) edges read
+        // density=0, an urban-INVERTING covariate (a residential grid reads 0 while
+        // the freeway over it reads 12). trace_attributes serializes edge.density =
+        // directededge->density(); this makes it honest on local edges too. Uses
+        // the same `density` UpdateSpeed just consumed for this edge's start node.
+        directededge.set_density(density);
+
         // Name continuity - on the directededge.
         uint32_t ntrans = nodeinfo.local_edge_count();
         for (uint32_t k = 0; k < ntrans; k++) {

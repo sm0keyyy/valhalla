@@ -68,3 +68,11 @@ docs/
 CONTRIBUTING.md
 NEWS 
 taginfo.json
+
+# shared data and nested worktrees
+/.git
+/dijkstras/
+/frozen/
+/graphreader/
+/isochrone/
+/valhalla-patches/

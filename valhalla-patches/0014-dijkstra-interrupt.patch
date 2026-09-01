@@ -1,0 +1,87 @@
+diff --git a/src/thor/dijkstras.cc b/src/thor/dijkstras.cc
+index 7158639..509474b 100644
+--- a/src/thor/dijkstras.cc
++++ b/src/thor/dijkstras.cc
+@@ -36,6 +36,10 @@ static const uint32_t kIsoHierGateLevel = []() -> uint32_t {
+   return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 2u;
+ }();
+ 
++// CarVitals fork (R2-12): how often the Compute loops poll the interrupt (in
++// settled edges). Matches thor's kInterruptIterationsInterval (pathalgorithm.h).
++static constexpr uint32_t kDijkstraInterruptInterval = 5000;
++
+ // CarVitals isochrone shortcut-riding (fork patch 0007): beyond this path-distance
+ // from origin (meters), the forward Dijkstra RIDES shortcut edges (collapsing a
+ // long highway run into a single settled label) and SUPPRESSES the underlying
+@@ -389,7 +393,13 @@ void Dijkstras::Compute(google::protobuf::RepeatedPtrField<valhalla::Location>&
+ 
+   // Compute the isotile
+   auto cb_decision = ExpansionRecommendation::continue_expansion;
++  uint32_t interrupt_n = 0;
+   while (cb_decision != ExpansionRecommendation::stop_expansion) {
++    // CarVitals fork (R2-12): poll the interrupt so a runaway expansion aborts
++    // instead of burning a worker + GBs until OOM (the client already retries).
++    if (interrupt_ && (interrupt_n++ % kDijkstraInterruptInterval) == 0) {
++      (*interrupt_)();
++    }
+     // Get next element from adjacency list. Check that it is valid. An
+     // invalid label indicates there are no edges that can be expanded.
+     uint32_t predindex = adjacencylist_.pop();
+@@ -780,7 +790,12 @@ void Dijkstras::ComputeMultiModal(
+ 
+   // Expand using adjacency list until we exceed threshold
+   auto cb_decision = ExpansionRecommendation::continue_expansion;
++  uint32_t interrupt_n = 0;
+   while (cb_decision != ExpansionRecommendation::stop_expansion) {
++    // CarVitals fork (R2-12): poll the interrupt so a runaway expansion aborts.
++    if (interrupt_ && (interrupt_n++ % kDijkstraInterruptInterval) == 0) {
++      (*interrupt_)();
++    }
+     // Get next element from adjacency list. Check that it is valid. An
+     // invalid label indicates there are no edges that can be expanded.
+     const uint32_t predindex = mmadjacencylist_.pop();
+diff --git a/src/thor/isochrone_action.cc b/src/thor/isochrone_action.cc
+index 01d105a..d7a660f 100644
+--- a/src/thor/isochrone_action.cc
++++ b/src/thor/isochrone_action.cc
+@@ -48,6 +48,10 @@ std::string thor_worker_t::isochrones(Api& request) {
+   std::shared_ptr<const GriddedData<2>> grid;
+   {
+     midgard::instr::Span _s("iso.expand"); // ConstructIsoTile + Dijkstra + cell marking
++    // CarVitals fork (R2-12): plumb the worker interrupt so a runaway isochrone
++    // expansion can be cancelled (mirrors route_action.cc setting it on the astar
++    // algorithms). Without this the Compute loop was uncancellable.
++    isochrone_gen.set_interrupt(interrupt);
+     grid = isochrone_gen.Expand(expansion_type, request, *reader, mode_costing, mode);
+   }
+ 
+diff --git a/valhalla/thor/dijkstras.h b/valhalla/thor/dijkstras.h
+index 28eb2b4..dee9782 100644
+--- a/valhalla/thor/dijkstras.h
++++ b/valhalla/thor/dijkstras.h
+@@ -49,6 +49,13 @@ public:
+    */
+   virtual void Clear();
+ 
++  // CarVitals fork (R2-12): plumb an interrupt so a runaway expansion can be
++  // aborted (mirrors AStarPathAlgorithm::set_interrupt; the worker sets it the
++  // same way route_action does for the astar algorithms).
++  void set_interrupt(const std::function<void()>* interrupt) {
++    interrupt_ = interrupt;
++  }
++
+   /**
+    * Compute the best first graph traversal from a list locations
+    * @param expansion_type  What type of expansion should be run
+@@ -171,7 +178,10 @@ protected:
+   // separately from the other paths
+   bool multipath_;
+ 
+-  // TODO: add an interrupt here so that the caller can abort the main loop externally
++  // CarVitals fork (R2-12): set via set_interrupt(); the Compute loops call it
++  // every kDijkstraInterruptInterval settled edges so prime_server's interrupt +
++  // the Node 60s timeout can actually cancel a runaway isochrone expansion.
++  const std::function<void()>* interrupt_ = nullptr;
+ 
+   /**
+    * Initialization prior to computing the graph expansion

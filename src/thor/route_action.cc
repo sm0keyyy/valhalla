@@ -416,6 +416,20 @@ thor::PathAlgorithm* thor_worker_t::get_path_algorithm(const std::string& routet
   }
 
   const auto& options = request.options();
+
+  // CarVitals 0008: fuel costing must run FORWARD-ONLY. The gallon metric has
+  // legitimately zero-cost edges (clamped decel/downhill) and direction-
+  // asymmetric Δv transition costs — both structurally incompatible with
+  // bidirectional A*'s meeting/termination logic (isolated empirically: bidir
+  // 442s on routes forward A* solves instantly). Fuel /route is offline
+  // analytics, never real-time, so forward-only latency is irrelevant.
+  {
+    auto fuel_itr = options.costings().find(options.costing_type());
+    if (fuel_itr != options.costings().end() && fuel_itr->second.options().fuel_cost()) {
+      return &timedep_forward;
+    }
+  }
+
   // If the origin has date_time set use timedep_forward method if the distance
   // between location is below some maximum distance (TBD).
   if (!origin.date_time().empty() && options.date_time_type() != Options::invariant &&

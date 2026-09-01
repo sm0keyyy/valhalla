@@ -11,10 +11,12 @@
 #ifdef ENABLE_LZ4
 #include <lz4frame.h>
 #endif
+#include <sys/mman.h> // CarVitals fork (I/O-F3): POSIX_MADV_* for DEM advice
 #include <sys/stat.h>
 
 #include <cmath>
 #include <cstddef>
+#include <cstdlib> // CarVitals fork (I/O-F3): getenv for DEM advice
 #include <filesystem>
 #include <future>
 #include <list>
@@ -36,6 +38,29 @@ constexpr int16_t NO_DATA_HIGH = 16384;
 constexpr int16_t NO_DATA_LOW = -16384;
 constexpr size_t TILE_COUNT = 180 * 360;
 constexpr int8_t UNPACKED_TILES_COUNT = 50;
+
+// CarVitals fork (I/O-F3): VALHALLA_ELEV_MADV={random,willneed,normal,sequential}
+// advises the DEM mmap. Upstream SEQUENTIAL is right for COMPRESSED tiles (one
+// linear inflate pass) but wrong for RAW tiles under the path-following bilinear
+// access pattern — RANDOM suppresses wasted readahead + drop-behind re-faults.
+// Default SEQUENTIAL = upstream behavior. Read once.
+inline int elev_madvice() {
+  static const int advice = []() -> int {
+    if (const char* e = std::getenv("VALHALLA_ELEV_MADV")) {
+      const std::string v(e);
+      if (v == "random")
+        return POSIX_MADV_RANDOM;
+      if (v == "willneed")
+        return POSIX_MADV_WILLNEED;
+      if (v == "normal")
+        return POSIX_MADV_NORMAL;
+      if (v == "sequential")
+        return POSIX_MADV_SEQUENTIAL;
+    }
+    return POSIX_MADV_SEQUENTIAL;
+  }();
+  return advice;
+}
 
 // macro is faster than inline function for this...
 #define out_of_range(v) v > NO_DATA_HIGH || v < NO_DATA_LOW
@@ -79,7 +104,7 @@ public:
       return false;
     }
     this->format = format;
-    data.map(path, size, POSIX_MADV_SEQUENTIAL, true);
+    data.map(path, size, elev_madvice(), true);
     return true;
   }
 

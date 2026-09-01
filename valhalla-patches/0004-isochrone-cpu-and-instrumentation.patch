@@ -1,0 +1,141 @@
+diff --git a/src/thor/isochrone.cc b/src/thor/isochrone.cc
+index 127c17693..c6442d75d 100644
+--- a/src/thor/isochrone.cc
++++ b/src/thor/isochrone.cc
+@@ -1,8 +1,10 @@
+ #include "thor/isochrone.h"
+ #include "midgard/distanceapproximator.h"
+ #include "midgard/logging.h"
++#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
+ 
+ #include <algorithm>
++#include <cstdlib>
+ 
+ using namespace valhalla::midgard;
+ using namespace valhalla::baldr;
+@@ -175,9 +177,19 @@ std::shared_ptr<const GriddedData<2>> Isochrone::Expand(const ExpansionType& exp
+                                                         const sif::mode_costing_t& mode_costing,
+                                                         const travel_mode_t mode) {
+   // Initialize and create the isotile
+-  ConstructIsoTile(expansion_type == ExpansionType::multimodal, api, mode);
++  {
++    midgard::instr::Span _s("iso.construct_tile"); // grid alloc (sized to contour bbox)
++    ConstructIsoTile(expansion_type == ExpansionType::multimodal, api, mode);
++  }
+   // Compute the expansion
+-  Dijkstras::Expand(expansion_type, api, reader, mode_costing, mode);
++  {
++    midgard::instr::Span _s("iso.dijkstra"); // settle edges + UpdateIsoTile marking
++    Dijkstras::Expand(expansion_type, api, reader, mode_costing, mode);
++  }
++  // Working-set proxy: number of edges settled by the Dijkstra. This is what
++  // the hierarchy-limit patch (0001) shrinks; pair it with the phase times to
++  // see whether the cost is expansion breadth vs grid/serialize.
++  midgard::instr::counter("iso.edges_settled", static_cast<double>(bdedgelabels_.size()));
+   return isotile_;
+ }
+ 
+@@ -213,16 +225,20 @@ void Isochrone::UpdateIsoTile(const EdgeLabel& pred,
+                               const PointLL& ll,
+                               float secs0,
+                               float dist0) {
+-  // Skip if the opposing edge has already been settled.
+-  graph_tile_ptr t2;
+-  GraphId opp = graphreader.GetOpposingEdgeId(pred.edgeid(), t2);
+-  EdgeStatusInfo es = edgestatus_.Get(opp);
+-  // process origin edge even if its opposite edge is permanent
+-  if (es.set() == EdgeSet::kPermanent && !pred.origin()) {
+-    return;
+-  }
+-
+-  // Get the DirectedEdge because we'll need its shape
++  // CarVitals fork (CPU-F1, env VALHALLA_ISO_SKIP_OPP_PRUNE=1, default off):
++  // the opposing-edge lookup (GetOpposingEdgeId = up to two tile-cache probes +
++  // a NodeInfo read, plus an edgestatus map probe) runs once per settled edge
++  // but is only NEEDED on the short-edge branch (to find ll0). On the long-edge
++  // branch it serves only the "opposing already settled" prune, whose effect is
++  // idempotent (UpdateIsoTileAlongSegment marks via SetIfLessThan). When on, we
++  // skip that prune on the long-edge branch and resolve the opposing edge only
++  // when the short-edge branch needs it — output-identical, less per-edge work.
++  static const bool kSkipOppPrune = []() {
++    const char* e = std::getenv("VALHALLA_ISO_SKIP_OPP_PRUNE");
++    return e && e[0] == '1';
++  }();
++
++  // Get the DirectedEdge (cheap; needed for the transit/ferry test + length).
+   graph_tile_ptr tile = graphreader.GetGraphTile(pred.edgeid().tile_base());
+   const DirectedEdge* edge = tile->directededge(pred.edgeid());
+ 
+@@ -232,14 +248,30 @@ void Isochrone::UpdateIsoTile(const EdgeLabel& pred,
+     return;
+   }
+ 
++  // For short edges just mark the segment between the 2 nodes of the edge. This
++  // avoids getting the shape for short edges.
++  auto len = pred.origin() ? pred.path_distance() : edge->length();
++  const bool short_edge = len < shape_interval_ * 1.5f;
++
++  // Opposing edge: always resolved for short edges (the segment endpoint ll0
++  // needs it); for long edges only to drive the already-settled prune (elided
++  // when kSkipOppPrune). Origin edge is processed even if its opposite edge is
++  // permanent.
++  graph_tile_ptr t2;
++  GraphId opp;
++  if (short_edge || !kSkipOppPrune) {
++    opp = graphreader.GetOpposingEdgeId(pred.edgeid(), t2);
++    EdgeStatusInfo es = edgestatus_.Get(opp);
++    if (es.set() == EdgeSet::kPermanent && !pred.origin()) {
++      return;
++    }
++  }
++
+   // Get the time and distance at the end node of the predecessor
+   float secs1 = pred.cost().secs;
+   float dist1 = static_cast<float>(pred.path_distance());
+ 
+-  // For short edges just mark the segment between the 2 nodes of the edge. This
+-  // avoid getting the shape for short edges.
+-  auto len = pred.origin() ? pred.path_distance() : edge->length();
+-  if (len < shape_interval_ * 1.5f) {
++  if (short_edge) {
+     PointLL ll0 = tile->get_node_ll(t2->directededge(opp)->endnode());
+     if (pred.origin()) {
+       // interpolate ll0 for origin edge using edge_label.path_distance()
+diff --git a/src/thor/isochrone_action.cc b/src/thor/isochrone_action.cc
+index 8e7809047..ccabf89c2 100644
+--- a/src/thor/isochrone_action.cc
++++ b/src/thor/isochrone_action.cc
+@@ -1,6 +1,8 @@
+ #include "thor/worker.h"
+ #include "tyr/serializers.h"
+ 
++#include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
++
+ using namespace valhalla::baldr;
+ using namespace valhalla::midgard;
+ 
+@@ -36,14 +38,22 @@ std::string thor_worker_t::isochrones(Api& request) {
+   auto expansion_type = costing == "multimodal" || costing == "transit"
+                             ? ExpansionType::multimodal
+                             : (reverse ? ExpansionType::reverse : ExpansionType::forward);
+-  auto grid = isochrone_gen.Expand(expansion_type, request, *reader, mode_costing, mode);
++  std::shared_ptr<const GriddedData<2>> grid;
++  {
++    midgard::instr::Span _s("iso.expand"); // ConstructIsoTile + Dijkstra + cell marking
++    grid = isochrone_gen.Expand(expansion_type, request, *reader, mode_costing, mode);
++  }
+ 
+   // e.g. in case of /expansion request
+   if (options.action() == Options_Action_expansion)
+     return "";
+ 
+   // make the final output (pbf, json or geotiff)
+-  std::string ret = tyr::serializeIsochrones(request, intervals, grid);
++  std::string ret;
++  {
++    midgard::instr::Span _s("iso.serialize"); // GenerateContours + encode
++    ret = tyr::serializeIsochrones(request, intervals, grid);
++  }
+ 
+   return ret;
+ }

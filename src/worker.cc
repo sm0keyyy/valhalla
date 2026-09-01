@@ -500,6 +500,8 @@ void parse_contours(const rapidjson::Document& doc,
       // Grab contour time and distance
       auto t = rapidjson::get_optional<float>(json_contour, "/time");
       auto d = rapidjson::get_optional<float>(json_contour, "/distance");
+      // CarVitals 0010: fuel contour in gallons
+      auto f = rapidjson::get_optional<float>(json_contour, "/fuel");
 
       // Set contour time/distance
       auto* contour = contours->Add();
@@ -508,6 +510,9 @@ void parse_contours(const rapidjson::Document& doc,
       }
       if (d) {
         contour->set_distance(*d);
+      }
+      if (f) {
+        contour->set_fuel(*f);
       }
 
       // If specified, grab and set contour color
@@ -519,8 +524,8 @@ void parse_contours(const rapidjson::Document& doc,
   }
 
   for (const auto& c : *contours) {
-    // You need at least something
-    if (!c.has_time_case() && !c.has_distance_case()) {
+    // You need at least something (CarVitals 0010: fuel counts)
+    if (!c.has_time_case() && !c.has_distance_case() && !c.has_fuel_case()) {
       throw valhalla_exception_t{111};
     }
   }

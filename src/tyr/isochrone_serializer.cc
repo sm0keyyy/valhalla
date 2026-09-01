@@ -414,7 +414,16 @@ std::string serializeIsochroneJson(Api& request,
       writer("fill", hex);          // geojson.io polys
       writer("fillOpacity", .33f);  // leaflet polys
       writer("color", hex);         // lines
-      writer("contour", std::get<1>(interval));
+      // CarVitals 0010: fuel intervals carry grid units internally; echo GALLONS
+      // to the client (round-trip of the requested {fuel: G}).
+      if (std::get<2>(interval) == "fuel") {
+        const auto& co = request.options().costings().find(request.options().costing_type())->second.options();
+        writer.set_precision(3);
+        writer("contour", std::get<1>(interval) * 60.0f / co.fuel_scale());
+        writer.set_precision(2);
+      } else {
+        writer("contour", std::get<1>(interval));
+      }
       writer("metric", std::get<2>(interval));
       writer.end_object(); // properties
 
