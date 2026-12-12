@@ -156,7 +156,16 @@ std::vector<PointLL> RegionConfig::ParseCenters(const std::string& text, size_t*
     const std::string lon_text = item.substr(comma + 1);
     const double lat = std::strtod(lat_text.c_str(), &end_lat);
     const double lon = std::strtod(lon_text.c_str(), &end_lon);
-    if (end_lat == lat_text.c_str() || end_lon == lon_text.c_str() || !std::isfinite(lat) ||
+    // Both numbers must be consumed entirely (surrounding whitespace is fine): "42.6x,-83"
+    // or "42,-83,5" is malformed, not a silently shortened center.
+    const bool parsed_both = end_lat != lat_text.c_str() && end_lon != lon_text.c_str();
+    while (*end_lat == ' ' || *end_lat == '\t') {
+      ++end_lat;
+    }
+    while (*end_lon == ' ' || *end_lon == '\t') {
+      ++end_lon;
+    }
+    if (!parsed_both || *end_lat != '\0' || *end_lon != '\0' || !std::isfinite(lat) ||
         !std::isfinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
       if (skipped) {
         ++*skipped;

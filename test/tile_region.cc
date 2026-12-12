@@ -76,6 +76,21 @@ TEST(TileRegion, ParseCenters) {
   EXPECT_TRUE(RegionConfig::ParseCenters("").empty());
   // Malformed, out-of-range and empty entries are skipped; the two good ones stay.
   EXPECT_EQ(RegionConfig::ParseCenters("42,-83;bogus;91,0;10,181;;1,2").size(), 2u);
+
+  // Each number must be consumed entirely; whitespace around it is fine.
+  size_t skipped = 0;
+  const auto spaced = RegionConfig::ParseCenters(" 42.662 , -83.555 ;\t41.5,-81.7\t", &skipped);
+  EXPECT_EQ(spaced.size(), 2u);
+  EXPECT_EQ(skipped, 0u);
+  skipped = 0;
+  const auto bad = RegionConfig::ParseCenters("42.6x,-83;42,-83,5;42,-83x;42,;,-83;   ,   ;1e,2", &skipped);
+  EXPECT_TRUE(bad.empty());
+  EXPECT_EQ(skipped, 7u);
+  ::setenv("VALHALLA_REGION_CENTERS", "42.662,-83.555x", 1);
+  ::setenv("VALHALLA_REGION_RADIUS_KM", "571", 1);
+  ::setenv("VALHALLA_REGION_MAX_BYTES", "8e9", 1);
+  EXPECT_FALSE(RegionConfig::FromEnv().enabled());
+  clear_env();
 }
 
 TEST(TileRegion, ConfigFromEnv) {
