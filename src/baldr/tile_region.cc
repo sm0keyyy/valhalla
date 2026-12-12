@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <format>
 #include <thread>
 
@@ -49,30 +50,59 @@ bool Truthy(const char* text) {
   return !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
 }
 
-// Non-negative finite number from the env (accepts "8e9" and "8000000000"), else `def`.
-double EnvNumber(const char* name, double def) {
+enum class EnvStatus { kUnset, kOk, kInvalid };
+
+// Strictly parses a finite, non-negative number from the env; "8e9" and "8000000000" both work.
+// Trailing text, nan/inf, negatives and out-of-range values are kInvalid and leave `out` alone.
+EnvStatus ReadEnvNumber(const char* name, double& out) {
   const char* e = std::getenv(name);
   if (!e || !*e) {
-    return def;
+    return EnvStatus::kUnset;
   }
   char* end = nullptr;
+  errno = 0;
   const double v = std::strtod(e, &end);
-  if (end == e || !std::isfinite(v) || v < 0) {
-    return def;
+  if (end == e || *end != '\0' || errno == ERANGE || !std::isfinite(v) || v < 0) {
+    return EnvStatus::kInvalid;
   }
-  return v;
+  out = v;
+  return EnvStatus::kOk;
 }
 
-// Bounding box (degrees, clamped to the world) that covers a circle of radius_km around c.
-AABB2<PointLL> CircleBBox(const PointLL& c, double radius_km) {
+// Longitude intervals inside [-180, 180] that together cover [lo, hi]. An interval that runs
+// past +-180 continues on the other side of the antimeridian, so it is split in two.
+std::vector<std::pair<double, double>> LonIntervals(double lo, double hi) {
+  const double width = hi - lo;
+  if (!(width >= 0.0)) {
+    return {}; // inverted or NaN
+  }
+  if (width >= 360.0 || !std::isfinite(lo)) {
+    return {{-180.0, 180.0}};
+  }
+  double start = std::fmod(lo + 180.0, 360.0);
+  if (start < 0.0) {
+    start += 360.0;
+  }
+  start -= 180.0; // [-180, 180)
+  const double end = start + width;
+  if (end <= 180.0) {
+    return {{start, end}};
+  }
+  return {{start, 180.0}, {-180.0, end - 360.0}};
+}
+
+// Boxes (degrees, inside the world, split at +-180) that cover a circle of radius_km around c.
+std::vector<AABB2<PointLL>> CircleBBoxes(const PointLL& c, double radius_km) {
   const double dlat = radius_km / kKmPerDegLat + 1e-4;
   const double lat_far = std::min(89.9, std::abs(c.lat()) + dlat);
   const double dlon = std::min(180.0, radius_km / (kKmPerDegLat * std::cos(lat_far * kDegToRad)) + 1e-4);
   const double minlat = std::max(-90.0, c.lat() - dlat);
   const double maxlat = std::min(90.0, c.lat() + dlat);
-  const double minlon = std::max(-180.0, c.lng() - dlon);
-  const double maxlon = std::min(180.0, c.lng() + dlon);
-  return AABB2<PointLL>(minlon, minlat, maxlon, maxlat);
+  std::vector<AABB2<PointLL>> boxes;
+  for (const auto& [lo, hi] : LonIntervals(c.lng() - dlon, c.lng() + dlon)) {
+    boxes.emplace_back(lo, minlat, hi, maxlat);
+  }
+  return boxes;
 }
 
 std::vector<RegionTile> SortedTiles(const std::unordered_map<uint64_t, RegionTile>& tiles) {
@@ -100,7 +130,7 @@ uint64_t SumLength(const std::vector<ByteRange>& ranges) {
 // ---------------------------------------------------------------------------------------
 // Config
 
-std::vector<PointLL> RegionConfig::ParseCenters(const std::string& text) {
+std::vector<PointLL> RegionConfig::ParseCenters(const std::string& text, size_t* skipped) {
   std::vector<PointLL> centers;
   size_t pos = 0;
   while (pos <= text.size()) {
@@ -110,8 +140,14 @@ std::vector<PointLL> RegionConfig::ParseCenters(const std::string& text) {
     }
     const std::string item = text.substr(pos, semi - pos);
     pos = semi + 1;
+    if (item.empty()) {
+      continue;
+    }
     const size_t comma = item.find(',');
     if (comma == std::string::npos) {
+      if (skipped) {
+        ++*skipped;
+      }
       continue;
     }
     char* end_lat = nullptr;
@@ -122,6 +158,9 @@ std::vector<PointLL> RegionConfig::ParseCenters(const std::string& text) {
     const double lon = std::strtod(lon_text.c_str(), &end_lon);
     if (end_lat == lat_text.c_str() || end_lon == lon_text.c_str() || !std::isfinite(lat) ||
         !std::isfinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      if (skipped) {
+        ++*skipped;
+      }
       continue;
     }
     centers.emplace_back(lon, lat); // PointLL is (lng, lat)
@@ -131,20 +170,64 @@ std::vector<PointLL> RegionConfig::ParseCenters(const std::string& text) {
 
 RegionConfig RegionConfig::FromEnv() {
   RegionConfig cfg;
+  bool bad = false;
+  // Reads one numeric knob. Unset keeps `def`. A malformed value, or one above `max`, is an
+  // ERROR and turns the whole region off: a typo must never widen what gets pinned.
+  auto number = [&bad](const char* name, double def, double max) {
+    double v = def;
+    switch (ReadEnvNumber(name, v)) {
+      case EnvStatus::kUnset:
+        return def;
+      case EnvStatus::kOk:
+        if (v <= max) {
+          return v;
+        }
+        [[fallthrough]];
+      case EnvStatus::kInvalid:
+        LOG_ERROR(std::format("{}='{}' is not a number from 0 to {}; region disabled", name,
+                              std::getenv(name), max));
+        bad = true;
+    }
+    return def;
+  };
   if (const char* e = std::getenv("VALHALLA_REGION_CENTERS")) {
-    cfg.centers = ParseCenters(e);
+    size_t skipped = 0;
+    cfg.centers = ParseCenters(e, &skipped);
+    if (skipped > 0) {
+      LOG_ERROR(std::format("VALHALLA_REGION_CENTERS has {} malformed or out-of-range entries; region "
+                            "disabled",
+                            skipped));
+      bad = true;
+    }
   }
-  cfg.radius_km = EnvNumber("VALHALLA_REGION_RADIUS_KM", 0);
-  cfg.local_radius_km = EnvNumber("VALHALLA_REGION_LOCAL_RADIUS_KM", 40);
-  cfg.max_bytes = static_cast<uint64_t>(EnvNumber("VALHALLA_REGION_MAX_BYTES", 0));
+  cfg.radius_km = number("VALHALLA_REGION_RADIUS_KM", 0, kMaxRegionRadiusKm);
+  cfg.local_radius_km = number("VALHALLA_REGION_LOCAL_RADIUS_KM", 40, kMaxRegionRadiusKm);
+  cfg.max_bytes = static_cast<uint64_t>(
+      number("VALHALLA_REGION_MAX_BYTES", 0, static_cast<double>(kMaxRegionBytes)));
   cfg.dry_run = Truthy(std::getenv("VALHALLA_REGION_DRY_RUN"));
   const long page = ::sysconf(_SC_PAGESIZE);
   cfg.page_size = page > 0 ? static_cast<uint64_t>(page) : 4096;
+  if (bad) {
+    cfg.max_bytes = 0; // off
+  }
   return cfg;
 }
 
 uint64_t EnvByteCount(const char* name, uint64_t def) {
-  return static_cast<uint64_t>(EnvNumber(name, static_cast<double>(def)));
+  double v = 0;
+  switch (ReadEnvNumber(name, v)) {
+    case EnvStatus::kUnset:
+      return def;
+    case EnvStatus::kOk:
+      if (v <= static_cast<double>(kMaxRegionBytes)) {
+        return static_cast<uint64_t>(v);
+      }
+      [[fallthrough]];
+    case EnvStatus::kInvalid:
+      LOG_ERROR(std::format("{}='{}' is not a byte count from 0 to {}; feature disabled", name,
+                            std::getenv(name), kMaxRegionBytes));
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -153,20 +236,23 @@ uint64_t EnvByteCount(const char* name, uint64_t def) {
 double DistanceToTileM(const GraphId& tile, const PointLL& from) {
   const AABB2<PointLL> bb = TileHierarchy::GetGraphIdBoundingBox(tile);
   const double lat = from.lat();
-  const double lon = from.lng();
   const double clat = std::clamp(lat, bb.miny(), bb.maxy());
-  const double clon = std::clamp(lon, bb.minx(), bb.maxx());
-  double best = Haversine(lat, lon, clat, clon);
-  // Off the east/west edge the nearest point of that meridian sits slightly poleward of the
-  // point's own latitude: tan(phi') = tan(phi) / cos(dlon). Only matters for the wide level 0
-  // and 1 tiles at the rim of a 500 km circle, but it keeps the pre-filter conservative.
-  if (clon != lon) {
-    const double dlon = (lon - clon) * kDegToRad;
-    const double c = std::cos(dlon);
-    if (c > 1e-6) {
-      const double phi = std::atan(std::tan(lat * kDegToRad) / c) / kDegToRad;
-      const double plat = std::clamp(phi, bb.miny(), bb.maxy());
-      best = std::min(best, Haversine(lat, lon, plat, clon));
+  double best = std::numeric_limits<double>::infinity();
+  // The point and its +-360 degree copies: a tile across the antimeridian is near the copy.
+  for (const double shift : {-360.0, 0.0, 360.0}) {
+    const double lon = from.lng() + shift;
+    const double clon = std::clamp(lon, bb.minx(), bb.maxx());
+    best = std::min(best, Haversine(lat, lon, clat, clon));
+    // Off the east/west edge the nearest point of that meridian sits slightly poleward of the
+    // point's own latitude: tan(phi') = tan(phi) / cos(dlon). Only matters for the wide level 0
+    // and 1 tiles at the rim of a 500 km circle, but it keeps the pre-filter conservative.
+    if (clon != lon) {
+      const double c = std::cos((lon - clon) * kDegToRad);
+      if (c > 1e-6) {
+        const double phi = std::atan(std::tan(lat * kDegToRad) / c) / kDegToRad;
+        const double plat = std::clamp(phi, bb.miny(), bb.maxy());
+        best = std::min(best, Haversine(lat, lon, plat, clon));
+      }
     }
   }
   return best;
@@ -181,14 +267,16 @@ std::vector<RegionTile> ListTilesNear(const std::vector<PointLL>& centers,
   const double radius_m = radius_km * 1000.0;
   std::unordered_map<uint64_t, RegionTile> found;
   for (const auto& center : centers) {
-    for (const auto& id : TileHierarchy::GetGraphIds(CircleBBox(center, radius_km), level)) {
-      const double d = DistanceToTileM(id, center);
-      if (d > radius_m) {
-        continue;
-      }
-      auto [it, inserted] = found.try_emplace(id.value, RegionTile{id, d});
-      if (!inserted && d < it->second.dist_m) {
-        it->second.dist_m = d;
+    for (const auto& box : CircleBBoxes(center, radius_km)) {
+      for (const auto& id : TileHierarchy::GetGraphIds(box, level)) {
+        const double d = DistanceToTileM(id, center);
+        if (d > radius_m) {
+          continue;
+        }
+        auto [it, inserted] = found.try_emplace(id.value, RegionTile{id, d});
+        if (!inserted && d < it->second.dist_m) {
+          it->second.dist_m = d;
+        }
       }
     }
   }
@@ -201,23 +289,25 @@ std::vector<RegionTile> ListTilesInBBox(const AABB2<PointLL>& bbox,
   if (level >= TileHierarchy::levels().size()) {
     return {};
   }
-  // Tiles::TileList clips to the world, but clamp here too so a padded isotile can never
-  // hand it an inverted or out-of-range box.
-  const AABB2<PointLL> clipped(std::max(-180.0, bbox.minx()), std::max(-90.0, bbox.miny()),
-                               std::min(180.0, bbox.maxx()), std::min(90.0, bbox.maxy()));
-  if (clipped.minx() > clipped.maxx() || clipped.miny() > clipped.maxy()) {
+  // Clamp latitude to the map and split longitude at +-180 (a padded isotile near the
+  // antimeridian spills past it). A tile reached from both halves is listed once.
+  const double miny = std::max(-90.0, bbox.miny());
+  const double maxy = std::min(90.0, bbox.maxy());
+  if (!(miny <= maxy) || !(bbox.minx() <= bbox.maxx())) {
     return {};
   }
   std::unordered_map<uint64_t, RegionTile> found;
-  for (const auto& id : TileHierarchy::GetGraphIds(clipped, level)) {
-    double d = 0;
-    if (!origins.empty()) {
-      d = DistanceToTileM(id, origins.front());
-      for (size_t i = 1; i < origins.size(); ++i) {
-        d = std::min(d, DistanceToTileM(id, origins[i]));
+  for (const auto& [lo, hi] : LonIntervals(bbox.minx(), bbox.maxx())) {
+    for (const auto& id : TileHierarchy::GetGraphIds(AABB2<PointLL>(lo, miny, hi, maxy), level)) {
+      double d = 0;
+      if (!origins.empty()) {
+        d = DistanceToTileM(id, origins.front());
+        for (size_t i = 1; i < origins.size(); ++i) {
+          d = std::min(d, DistanceToTileM(id, origins[i]));
+        }
       }
+      found.try_emplace(id.value, RegionTile{id, d});
     }
-    found.try_emplace(id.value, RegionTile{id, d});
   }
   return SortedTiles(found);
 }
@@ -284,6 +374,70 @@ bool RangesCover(std::span<const ByteRange> merged, uint64_t offset, uint64_t le
   }
   --it;
   return it->offset <= offset && offset + length <= it->end();
+}
+
+std::vector<ByteRange> IntersectRange(std::span<const ByteRange> merged, ByteRange r) {
+  std::vector<ByteRange> out;
+  if (r.length == 0) {
+    return out;
+  }
+  // First range that ends after r starts; ranges are sorted and do not overlap.
+  auto it = std::upper_bound(merged.begin(), merged.end(), r.offset,
+                             [](uint64_t value, const ByteRange& m) { return value < m.end(); });
+  for (; it != merged.end() && it->offset < r.end(); ++it) {
+    const uint64_t start = std::max(it->offset, r.offset);
+    const uint64_t end = std::min(it->end(), r.end());
+    if (end > start) {
+      out.push_back({start, end - start});
+    }
+  }
+  return out;
+}
+
+uint64_t RangeSet::Uncovered(ByteRange r) const {
+  uint64_t covered = 0;
+  auto it = ranges_.upper_bound(r.offset);
+  if (it != ranges_.begin()) {
+    const auto prev = std::prev(it);
+    if (prev->second > r.offset) {
+      covered += std::min(prev->second, r.end()) - r.offset;
+    }
+  }
+  for (; it != ranges_.end() && it->first < r.end(); ++it) {
+    covered += std::min(it->second, r.end()) - it->first;
+  }
+  return r.length - covered;
+}
+
+void RangeSet::Add(ByteRange r) {
+  if (r.length == 0) {
+    return;
+  }
+  uint64_t start = r.offset;
+  uint64_t end = r.end();
+  auto it = ranges_.upper_bound(start);
+  if (it != ranges_.begin()) {
+    const auto prev = std::prev(it);
+    if (prev->second >= start) {
+      start = prev->first;
+      end = std::max(end, prev->second);
+      ranges_.erase(prev);
+    }
+  }
+  while (it != ranges_.end() && it->first <= end) {
+    end = std::max(end, it->second);
+    it = ranges_.erase(it);
+  }
+  ranges_[start] = end;
+}
+
+std::vector<ByteRange> RangeSet::Ranges() const {
+  std::vector<ByteRange> out;
+  out.reserve(ranges_.size());
+  for (const auto& [start, end] : ranges_) {
+    out.push_back({start, end - start});
+  }
+  return out;
 }
 
 ByteRange AlignToPages(uint64_t offset, uint64_t size, uint64_t page_size, uint64_t archive_size) {
@@ -364,10 +518,6 @@ const TileRegion* TileRegion::Get() {
   return g_region.load(std::memory_order_acquire);
 }
 
-bool TileRegion::IsLocked(uint64_t offset, uint64_t length) const {
-  return RangesCover(std::span<const ByteRange>(ranges_.data(), locked_ranges()), offset, length);
-}
-
 std::shared_ptr<const std::vector<ByteRange>> TileRegion::ReclaimRanges() const {
   const size_t n = locked_ranges();
   std::lock_guard<std::mutex> lock(gaps_mutex_);
@@ -387,7 +537,9 @@ std::shared_ptr<const std::vector<ByteRange>> TileRegion::ReclaimRanges() const 
 void TileRegion::Pin() {
   const auto started = std::chrono::steady_clock::now();
   uint64_t locked_bytes = 0;
-  try {
+  // Early returns inside leave locked_bytes at what is locked so far; the final line below is
+  // logged on every path, so a waiting bench always sees how the pin ended.
+  auto lock_all = [&]() {
     const int fd = ::open(tar_file_.c_str(), O_RDONLY);
     if (fd < 0) {
       LOG_ERROR(std::format("region pin failed: open {}: errno={} ({}); serving unpinned", tar_file_,
@@ -410,18 +562,26 @@ void TileRegion::Pin() {
         LOG_ERROR(std::format("region pin failed: mlock {} bytes at offset {}: errno={} ({}); locked "
                               "{} of {} bytes, serving continues with the rest unpinned",
                               r.length, r.offset, e, std::strerror(e), locked_bytes, planned_bytes_));
-        break;
+        return;
       }
       locked_bytes += r.length;
       locked_.store(++done, std::memory_order_release);
     }
+  };
+  try {
+    lock_all();
   } catch (const std::exception& e) {
     LOG_ERROR(std::format("region pin failed: {}; serving continues", e.what()));
   }
-  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
-                        .count();
-  LOG_INFO(std::format("region pinned: {} bytes of {} planned, {} ms", locked_bytes, planned_bytes_,
-                       static_cast<uint64_t>(ms)));
+  const auto ms = static_cast<uint64_t>(
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+  if (locked_bytes == planned_bytes_) {
+    LOG_INFO(std::format("region pinned: {} bytes of {} planned, {} ms", locked_bytes, planned_bytes_, ms));
+  } else {
+    // Not the completion line: a partial pin must never read as a finished one.
+    LOG_ERROR(std::format("region pinned: partial {} of {} planned bytes, {} ms", locked_bytes,
+                          planned_bytes_, ms));
+  }
 }
 
 void TileRegion::Init(const std::string& tar_file,

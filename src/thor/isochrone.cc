@@ -51,13 +51,14 @@ std::vector<GeoPoint<PrecisionT>> OriginEdgeShape(const std::vector<GeoPoint<Pre
 const uint64_t kPrefetchMaxBytes = EnvByteCount("VALHALLA_ISO_PREFETCH_MAX_BYTES", 0);
 // Same variable and default as the 0001 hierarchy gate in dijkstras.cc: past this path
 // distance the expansion stops descending into level 2, so level 2 is only needed near
-// the origin. 0 = no gate, level 2 is then unbounded and is not prefetched.
+// the origin. 0 = no gate: level 2 is then unbounded, and only the margin below is prefetched.
 const uint32_t kPrefetchHierDistM = []() -> uint32_t {
   const char* e = std::getenv("VALHALLA_ISO_HIER_DIST_M");
   return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 25000u;
 }();
 // Extra radius around the gate for level 2 tiles (km): path distance is longer than the
-// straight line, so tiles a bit past the gate distance can still be entered.
+// straight line, so tiles a bit past the gate distance can still be entered. With the gate
+// off this margin alone is the level 2 radius, which still covers the origin's own tiles.
 constexpr double kPrefetchLocalMarginKm = 15.0;
 
 // Tiles to prefetch, highest priority first: level 0 over the reach bbox, then level 2
@@ -71,11 +72,9 @@ std::vector<GraphId> PrefetchTileList(const AABB2<PointLL>& reach,
   for (const auto& t : ListTilesInBBox(reach, 0, origins)) {
     ids.push_back(t.id);
   }
-  if (hier_dist_m > 0) {
-    const double radius_km = hier_dist_m / 1000.0 + kPrefetchLocalMarginKm;
-    for (const auto& t : ListTilesNear(origins, radius_km, 2)) {
-      ids.push_back(t.id);
-    }
+  const double radius_km = hier_dist_m / 1000.0 + kPrefetchLocalMarginKm;
+  for (const auto& t : ListTilesNear(origins, radius_km, 2)) {
+    ids.push_back(t.id);
   }
   for (const auto& t : ListTilesInBBox(reach, 1, origins)) {
     ids.push_back(t.id);

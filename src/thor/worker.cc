@@ -4,7 +4,7 @@
 
 #include <boost/property_tree/ptree.hpp>
 
-#include <sys/mman.h> // CarVitals fork (I/O-F2): MADV_DONTNEED / COLD / PAGEOUT
+#include <sys/mman.h> // CarVitals fork (I/O-F2): MADV_DONTNEED / MADV_COLD
 
 #include <cstdlib> // CarVitals fork (I/O-F2): getenv for the tile-reclaim gate
 #include <functional>
@@ -12,12 +12,9 @@
 #include <string>
 #include <unordered_map>
 
-// Linux added MADV_COLD/PAGEOUT in 5.4; guard for older build headers.
+// Linux added MADV_COLD in 5.4; guard for older build headers.
 #ifndef MADV_COLD
 #define MADV_COLD 20
-#endif
-#ifndef MADV_PAGEOUT
-#define MADV_PAGEOUT 21
 #endif
 
 using namespace valhalla;
@@ -386,7 +383,7 @@ void thor_worker_t::cleanup() {
   //   dontneed | 1 → free now, next request re-faults the whole working set;
   //   cold          → mark inactive, reclaimed only under pressure (cheaper
   //                   back-to-back access);
-  //   pageout       → actively reclaim now via the normal reclaim path.
+  //   pageout       → rejected: logged as an ERROR and treated as dontneed.
   // With a pinned tile region (VALHALLA_REGION_*, speed2 V-1) the advice applies only to
   // the tar outside the locked ranges: see GraphReader::DropTileExtractPages.
   static const int kReclaimAdvice = []() -> int {
@@ -398,8 +395,11 @@ void thor_worker_t::cleanup() {
       return MADV_DONTNEED;
     if (m == "cold")
       return MADV_COLD;
-    if (m == "pageout")
-      return MADV_PAGEOUT;
+    if (m == "pageout") {
+      // MADV_PAGEOUT is banned (145k major faults in the June bench): never dispatch it.
+      LOG_ERROR("VALHALLA_TILE_RECLAIM=pageout is not supported; using dontneed");
+      return MADV_DONTNEED;
+    }
     return -1;
   }();
   if (kReclaimAdvice >= 0) {

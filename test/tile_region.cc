@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <set>
@@ -410,6 +411,145 @@ TEST(TileRegion, PlanSummaryHasTheLogFields) {
   for (const char* field : {", L1 ", ", L2 ", "pinned ", "skipped "}) {
     EXPECT_NE(line.find(field), std::string::npos) << field;
   }
+}
+
+TEST(TileRegion, ConfigRejectsBadValues) {
+  clear_env();
+  ::setenv("VALHALLA_REGION_CENTERS", "42.662,-83.555", 1);
+  ::setenv("VALHALLA_REGION_RADIUS_KM", "571", 1);
+  // The 8e9 ceiling is inclusive; everything above it, and every malformed number, turns
+  // the region off instead of being clamped, truncated or read as zero.
+  for (const char* ok : {"8e9", "8000000000", "1"}) {
+    ::setenv("VALHALLA_REGION_MAX_BYTES", ok, 1);
+    EXPECT_TRUE(RegionConfig::FromEnv().enabled()) << ok;
+  }
+  EXPECT_EQ(kMaxRegionBytes, uint64_t{8000000000});
+  for (const char* bad : {"9e9", "8000000001", "1e30", "1e400", "abc", "-5", "8e9x", "nan", "inf", "8e9 "}) {
+    ::setenv("VALHALLA_REGION_MAX_BYTES", bad, 1);
+    const auto cfg = RegionConfig::FromEnv();
+    EXPECT_FALSE(cfg.enabled()) << bad;
+    EXPECT_EQ(cfg.max_bytes, uint64_t{0}) << bad;
+  }
+
+  ::setenv("VALHALLA_REGION_MAX_BYTES", "8e9", 1);
+  for (const char* bad : {"abc", "-1", "20101", "5km"}) {
+    ::setenv("VALHALLA_REGION_RADIUS_KM", bad, 1);
+    EXPECT_FALSE(RegionConfig::FromEnv().enabled()) << "radius " << bad;
+  }
+  ::setenv("VALHALLA_REGION_RADIUS_KM", "571", 1);
+  for (const char* bad : {"abc", "-3", "99999"}) {
+    ::setenv("VALHALLA_REGION_LOCAL_RADIUS_KM", bad, 1);
+    EXPECT_FALSE(RegionConfig::FromEnv().enabled()) << "local radius " << bad;
+  }
+  ::unsetenv("VALHALLA_REGION_LOCAL_RADIUS_KM");
+  EXPECT_TRUE(RegionConfig::FromEnv().enabled());
+
+  // One malformed center disables the region even though another one parses.
+  ::setenv("VALHALLA_REGION_CENTERS", "42.662,-83.555;bogus", 1);
+  EXPECT_FALSE(RegionConfig::FromEnv().enabled());
+  ::setenv("VALHALLA_REGION_CENTERS", "42.662,-83.555;95,0", 1);
+  EXPECT_FALSE(RegionConfig::FromEnv().enabled());
+
+  // The prefetch cap shares the parser and the ceiling.
+  ::setenv("VALHALLA_ISO_PREFETCH_MAX_BYTES", "2e9", 1);
+  EXPECT_EQ(EnvByteCount("VALHALLA_ISO_PREFETCH_MAX_BYTES", 7), uint64_t{2000000000});
+  for (const char* bad : {"9e9", "abc", "-1", "2e9x"}) {
+    ::setenv("VALHALLA_ISO_PREFETCH_MAX_BYTES", bad, 1);
+    EXPECT_EQ(EnvByteCount("VALHALLA_ISO_PREFETCH_MAX_BYTES", 7), uint64_t{0}) << bad;
+  }
+  ::unsetenv("VALHALLA_ISO_PREFETCH_MAX_BYTES");
+  EXPECT_EQ(EnvByteCount("VALHALLA_ISO_PREFETCH_MAX_BYTES", 7), uint64_t{7});
+  clear_env();
+}
+
+TEST(TileRegion, ListTilesNearWrapsAtTheAntimeridian) {
+  const PointLL east(179.9, 10.5);
+  const PointLL west(-179.9, 10.5);
+  const uint64_t tile_east = TileHierarchy::GetGraphId(east, 1).value; // [179, 180]
+  const uint64_t tile_west = TileHierarchy::GetGraphId(west, 1).value; // [-180, -179]
+  ASSERT_NE(tile_east, tile_west);
+
+  // 0.1 degrees of longitude at latitude 10.5 across the date line.
+  const double across_m = 0.1 * 111195.0 * std::cos(10.5 * 3.14159265358979323846 / 180.0);
+  EXPECT_NEAR(DistanceToTileM(TileHierarchy::GetGraphId(west, 1), east), across_m, 300.0);
+  EXPECT_NEAR(DistanceToTileM(TileHierarchy::GetGraphId(east, 1), west), across_m, 300.0);
+
+  const std::vector<PointLL> centers = {east, west};
+  for (const PointLL& center : centers) {
+    const bool on_east = center.lng() > 0;
+    for (int l = 1; l < 3; ++l) {
+      const auto level = static_cast<uint8_t>(l);
+      const auto got = ListTilesNear({center}, 50.0, level);
+      std::set<uint64_t> have;
+      for (const auto& t : got) {
+        have.insert(t.id.value);
+      }
+      EXPECT_EQ(have.size(), got.size());
+      if (l == 1) {
+        EXPECT_EQ(have.count(tile_east), 1u);
+        EXPECT_EQ(have.count(tile_west), 1u);
+      }
+      // Brute force over both sides of the line.
+      const AABB2<PointLL> near_edge(on_east ? 170.0 : -180.0, 5.0, on_east ? 180.0 : -170.0, 16.0);
+      const AABB2<PointLL> far_edge(on_east ? -180.0 : 170.0, 5.0, on_east ? -170.0 : 180.0, 16.0);
+      std::set<uint64_t> expected;
+      for (const auto& box : {near_edge, far_edge}) {
+        for (const auto& id : TileHierarchy::GetGraphIds(box, level)) {
+          if (DistanceToTileM(id, center) <= 50000.0) {
+            expected.insert(id.value);
+          }
+        }
+      }
+      EXPECT_EQ(have, expected) << "level " << l << " center " << center.lng();
+    }
+  }
+}
+
+TEST(TileRegion, ListTilesInBBoxWrapsAtTheAntimeridian) {
+  const uint64_t tile_east = TileHierarchy::GetGraphId(PointLL(179.5, 10.2), 1).value;
+  const uint64_t tile_west = TileHierarchy::GetGraphId(PointLL(-179.5, 10.2), 1).value;
+  const std::vector<AABB2<PointLL>> boxes = {AABB2<PointLL>(179.5, 10.1, 180.5, 10.4),
+                                             AABB2<PointLL>(-180.5, 10.1, -179.5, 10.4)};
+  for (const auto& box : boxes) {
+    const auto tiles = ListTilesInBBox(box, 1, {});
+    std::set<uint64_t> have;
+    for (const auto& t : tiles) {
+      have.insert(t.id.value);
+    }
+    EXPECT_EQ(tiles.size(), 2u);
+    EXPECT_EQ(have, (std::set<uint64_t>{tile_east, tile_west}));
+  }
+  // A box as wide as the world lists each tile of its row once.
+  EXPECT_EQ(ListTilesInBBox(AABB2<PointLL>(-200.0, 10.1, 200.0, 10.4), 1, {}).size(), 360u);
+}
+
+TEST(TileRegion, IntersectRange) {
+  const std::vector<ByteRange> gaps = {{0, 4096}, {8192, 4096}};
+  EXPECT_EQ(IntersectRange(gaps, {0, 16384}), (std::vector<ByteRange>{{0, 4096}, {8192, 4096}}));
+  EXPECT_EQ(IntersectRange(gaps, {4096, 8192}), (std::vector<ByteRange>{{8192, 4096}}));
+  EXPECT_EQ(IntersectRange(gaps, {2048, 4096}), (std::vector<ByteRange>{{2048, 2048}}));
+  EXPECT_TRUE(IntersectRange(gaps, {4096, 4096}).empty()); // exactly the locked space
+  EXPECT_TRUE(IntersectRange(gaps, {100000, 10}).empty());
+  EXPECT_TRUE(IntersectRange(gaps, {0, 0}).empty());
+  EXPECT_TRUE(IntersectRange({}, {0, 100}).empty());
+}
+
+TEST(TileRegion, RangeSetChargesSharedPagesOnce) {
+  RangeSet s;
+  EXPECT_EQ(s.Uncovered({0, 100}), 100u);
+  s.Add({0, 100});
+  EXPECT_EQ(s.Uncovered({0, 100}), 0u);
+  EXPECT_EQ(s.Uncovered({50, 100}), 50u);
+  s.Add({100, 100}); // touches: one range
+  EXPECT_EQ(s.Ranges(), (std::vector<ByteRange>{{0, 200}}));
+  s.Add({500, 100});
+  s.Add({550, 100});
+  EXPECT_EQ(s.Ranges(), (std::vector<ByteRange>{{0, 200}, {500, 150}}));
+  EXPECT_EQ(s.Uncovered({150, 400}), 300u);
+  s.Add({150, 400});
+  EXPECT_EQ(s.Ranges(), (std::vector<ByteRange>{{0, 650}}));
+  s.Add({0, 0});
+  EXPECT_EQ(s.Ranges(), (std::vector<ByteRange>{{0, 650}}));
 }
 
 TEST(TileRegion, InitIsInertWithoutEnv) {

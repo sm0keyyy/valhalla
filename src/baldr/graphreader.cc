@@ -198,9 +198,14 @@ uint64_t GraphReader::PrefetchTileExtract(const std::vector<GraphId>& tile_bases
     return p > 0 ? static_cast<uint64_t>(p) : 4096;
   }();
   const TileRegion* region = TileRegion::Get();
-  const bool pinned = region && region->tar_file() == archive.tar_file;
+  // Pages the region has locked need no advice. Take the unlocked gaps up front so a tile that
+  // straddles a locked range is charged (and advised) only for its unlocked pages.
+  std::shared_ptr<const std::vector<ByteRange>> unlocked;
+  if (region && region->tar_file() == archive.tar_file) {
+    unlocked = region->ReclaimRanges();
+  }
 
-  std::vector<ByteRange> wanted;
+  RangeSet wanted; // pages already chosen, so a page two tiles share is charged once
   uint64_t charged = 0;
   for (const auto& id : tile_bases) {
     const auto t = tile_extract_->tiles.find(id.tile_base().value);
@@ -208,28 +213,37 @@ uint64_t GraphReader::PrefetchTileExtract(const std::vector<GraphId>& tile_bases
       continue;
     }
     const uint64_t offset = static_cast<uint64_t>(t->second.first - base);
-    const uint64_t size = t->second.second;
-    if (pinned && region->IsLocked(offset, size)) {
-      continue;
-    }
-    const ByteRange r = AlignToPages(offset, size, page_size, archive_size);
+    const ByteRange r = AlignToPages(offset, t->second.second, page_size, archive_size);
     if (r.length == 0) {
       continue;
     }
+    std::vector<ByteRange> pieces;
+    if (unlocked) {
+      pieces = IntersectRange(*unlocked, r);
+    } else {
+      pieces.push_back(r);
+    }
+    uint64_t fresh = 0;
+    for (const auto& p : pieces) {
+      fresh += wanted.Uncovered(p);
+    }
+    if (fresh == 0) {
+      continue;
+    }
     // The caller orders tiles by priority, so stop at the first one that does not fit.
-    if (charged + r.length > max_bytes) {
+    if (charged + fresh > max_bytes) {
       break;
     }
-    charged += r.length;
-    wanted.push_back(r);
+    charged += fresh;
+    for (const auto& p : pieces) {
+      wanted.Add(p);
+    }
   }
 
-  uint64_t advised = 0;
-  for (const auto& r : MergeRanges(std::move(wanted), page_size)) {
+  for (const auto& r : wanted.Ranges()) {
     archive.advise_range(MADV_WILLNEED, r.offset, r.length);
-    advised += r.length;
   }
-  return advised;
+  return charged;
 }
 
 void GraphReader::load_remote_tar_offsets() {

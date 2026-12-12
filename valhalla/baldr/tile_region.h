@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -67,6 +68,12 @@ struct RegionTile {
   double dist_m = 0;
 };
 
+// Ceilings on the env knobs. The operator's ruling caps the pinned region at 8 GB; a larger
+// VALHALLA_REGION_MAX_BYTES (or prefetch cap) is rejected, not clamped. The radius ceiling is
+// half the Earth's circumference, so anything bigger is a typo.
+constexpr uint64_t kMaxRegionBytes = 8000000000ull;
+constexpr double kMaxRegionRadiusKm = 20100.0;
+
 struct RegionConfig {
   std::vector<midgard::PointLL> centers; // VALHALLA_REGION_CENTERS "lat,lon;lat,lon"
   double radius_km = 0;                  // VALHALLA_REGION_RADIUS_KM: level 0 + 1 (0 = off)
@@ -80,8 +87,10 @@ struct RegionConfig {
   }
 
   static RegionConfig FromEnv();
-  // "lat,lon;lat,lon" -> centers. Malformed or out-of-range entries are skipped.
-  static std::vector<midgard::PointLL> ParseCenters(const std::string& text);
+  // "lat,lon;lat,lon" -> centers. Malformed or out-of-range entries are skipped; `skipped`
+  // (optional) counts them. FromEnv() turns the region off when any entry was skipped.
+  static std::vector<midgard::PointLL> ParseCenters(const std::string& text,
+                                                    size_t* skipped = nullptr);
 };
 
 struct RegionPlan {
@@ -103,8 +112,9 @@ struct RegionPlan {
   std::string Summary(const RegionConfig& cfg) const;
 };
 
-// A non-negative number from the env as a byte count; accepts "8e9" and "8000000000". `def`
-// when the variable is unset, empty, negative or not a number.
+// A byte count from the env; accepts "8e9" and "8000000000". `def` when unset or empty. A
+// malformed, negative or non-finite value, or one above kMaxRegionBytes, logs an ERROR and
+// returns 0 (feature off).
 uint64_t EnvByteCount(const char* name, uint64_t def = 0);
 
 // Great-circle distance in meters from `from` to the nearest point of the tile's bbox
@@ -132,6 +142,23 @@ std::vector<ByteRange> ComplementRanges(std::span<const ByteRange> merged, uint6
 
 // True when [offset, offset+length) lies inside one range of `merged` (sorted, merged).
 bool RangesCover(std::span<const ByteRange> merged, uint64_t offset, uint64_t length);
+
+// The parts of `r` that lie inside `merged` (sorted, non-overlapping), in order. GraphReader
+// passes the gaps between locked ranges to get exactly the unlocked part of a tile's pages.
+std::vector<ByteRange> IntersectRange(std::span<const ByteRange> merged, ByteRange r);
+
+// Disjoint byte ranges that report how much of a new range they do not cover yet. The
+// prefetch charges its byte budget with Uncovered(), so a page shared by two tiles, or already
+// advised, is charged once.
+class RangeSet {
+public:
+  uint64_t Uncovered(ByteRange r) const;
+  void Add(ByteRange r); // merges with overlapping and touching ranges
+  std::vector<ByteRange> Ranges() const;
+
+private:
+  std::map<uint64_t, uint64_t> ranges_; // start -> end
+};
 
 // Page-align [offset, offset+size) outward, clamped to the archive size rounded up to a page.
 ByteRange AlignToPages(uint64_t offset, uint64_t size, uint64_t page_size, uint64_t archive_size);
@@ -171,8 +198,6 @@ public:
   size_t locked_ranges() const {
     return locked_.load(std::memory_order_acquire);
   }
-  // True when the whole extent lies inside the ranges that are locked right now.
-  bool IsLocked(uint64_t offset, uint64_t length) const;
   // Gaps of the locked ranges inside [0, tar_size): what the per-request reclaim may drop.
   // With nothing locked yet this is the whole archive. Cached until locked_ranges() moves.
   std::shared_ptr<const std::vector<ByteRange>> ReclaimRanges() const;
