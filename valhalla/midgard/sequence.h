@@ -262,6 +262,20 @@ public:
 #endif
   }
 
+  // CarVitals fork (speed2 V-1): the same raw madvise over [byte_offset, byte_offset +
+  // byte_length) of the mapping, clamped to its end. byte_offset must be page-aligned.
+  // Used to reclaim only the part of the tar outside the pinned region
+  // (MADV_DONTNEED) and to prefetch tiles ahead of an expansion (MADV_WILLNEED).
+  void advise_range(int advice, size_t byte_offset, size_t byte_length) {
+#if !defined(_WIN32)
+    const size_t total = count * sizeof(T);
+    if (ptr && byte_offset < total) {
+      ::madvise(static_cast<char*>(ptr) + byte_offset, std::min(byte_length, total - byte_offset),
+                advice);
+    }
+#endif
+  }
+
 protected:
   void* ptr;
   size_t count;
@@ -691,6 +705,11 @@ struct tar {
   // mem_map::reclaim (MADV_DONTNEED / MADV_COLD / MADV_PAGEOUT).
   void reclaim(int advice) {
     mm.reclaim(advice);
+  }
+
+  // CarVitals fork (speed2 V-1): range form of reclaim; see mem_map::advise_range.
+  void advise_range(int advice, size_t byte_offset, size_t byte_length) {
+    mm.advise_range(advice, byte_offset, byte_length);
   }
 
   // Callback per entry: (name, data_ptr, size). Return true to continue, false to stop.

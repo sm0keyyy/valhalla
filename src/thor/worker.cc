@@ -387,6 +387,8 @@ void thor_worker_t::cleanup() {
   //   cold          → mark inactive, reclaimed only under pressure (cheaper
   //                   back-to-back access);
   //   pageout       → actively reclaim now via the normal reclaim path.
+  // With a pinned tile region (VALHALLA_REGION_*, speed2 V-1) the advice applies only to
+  // the tar outside the locked ranges: see GraphReader::DropTileExtractPages.
   static const int kReclaimAdvice = []() -> int {
     const char* e = std::getenv("VALHALLA_TILE_RECLAIM");
     if (!e)

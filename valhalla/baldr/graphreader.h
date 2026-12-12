@@ -543,7 +543,16 @@ public:
   // the tile_extract mmap (advice = MADV_DONTNEED / MADV_COLD / MADV_PAGEOUT)
   // after a memory-heavy request, instead of waiting for natural reclaim. No-op
   // unless a tile_extract is in use. Read-only shared map → safe; re-faults.
+  // CarVitals fork (speed2 V-1): the ranges that the tile region has locked
+  // (valhalla/baldr/tile_region.h) are skipped, so their mappings stay populated.
   void DropTileExtractPages(int advice);
+
+  // CarVitals fork (speed2 V-1): MADV_WILLNEED over the tar extents of the given tile
+  // bases, in the order given, until `max_bytes` of page-aligned extents is reached.
+  // Tiles already locked by the tile region are skipped. Asynchronous readahead, so
+  // later faults on those tiles are minor. Returns the bytes advised (0 without a
+  // tile_extract or with max_bytes == 0).
+  uint64_t PrefetchTileExtract(const std::vector<GraphId>& tile_bases, uint64_t max_bytes);
 
   /**
    * Convenience method to get an opposing directed edge.

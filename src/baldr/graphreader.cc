@@ -1,5 +1,6 @@
 #include "baldr/graphreader.h"
 #include "baldr/curl_tilegetter.h"
+#include "baldr/tile_region.h" // CarVitals fork (speed2 V-1): pinned tile region
 #include "incident_singleton.h"
 #include "midgard/encoded.h"
 #include "midgard/logging.h"
@@ -13,6 +14,7 @@
 #include <span>
 #include <string>
 #include <sys/mman.h> // CarVitals fork (I/O-F1): POSIX_MADV_RANDOM/SEQUENTIAL
+#include <unistd.h> // CarVitals fork (speed2 V-1): sysconf(_SC_PAGESIZE)
 #include <utility>
 
 using namespace valhalla::midgard;
@@ -124,6 +126,9 @@ GraphReader::tile_extract_t::tile_extract_t(const boost::property_tree::ptree& p
         if (corrupt_blocks) {
           LOG_WARN("Tile extract had {} corrupt blocks", corrupt_blocks);
         }
+        // CarVitals fork (speed2 V-1): the first tile_extract in the process plans and pins
+        // the tile region (env-gated, off by default; never throws, never blocks on I/O).
+        TileRegion::Init(archive->tar_file, archive->mm.get(), archive->mm.size(), tiles);
       }
     } catch (const std::exception& e) {
       LOG_ERROR(e.what());
@@ -161,9 +166,70 @@ GraphReader::tile_extract_t::tile_extract_t(const boost::property_tree::ptree& p
 // tar is non-const through the shared_ptr even though tile_extract_ is
 // shared_ptr<const tile_extract_t>.
 void GraphReader::DropTileExtractPages(int advice) {
-  if (tile_extract_ && tile_extract_->archive) {
-    tile_extract_->archive->reclaim(advice);
+  if (!tile_extract_ || !tile_extract_->archive) {
+    return;
   }
+  // CarVitals fork (speed2 V-1): with a pinned region, drop only the gaps between its locked
+  // ranges. Dropping the locked ranges as well would only discard this mapping's PTEs (the
+  // pages stay resident under mlock) and make the next request pay a minor fault per page.
+  // Nothing locked yet (or no region) -> the gap list is the whole archive, as before.
+  const TileRegion* region = TileRegion::Get();
+  if (region && region->tar_file() == tile_extract_->archive->tar_file) {
+    const auto gaps = region->ReclaimRanges();
+    for (const auto& gap : *gaps) {
+      tile_extract_->archive->advise_range(advice, gap.offset, gap.length);
+    }
+    return;
+  }
+  tile_extract_->archive->reclaim(advice);
+}
+
+// CarVitals fork (speed2 V-1): see graphreader.h.
+uint64_t GraphReader::PrefetchTileExtract(const std::vector<GraphId>& tile_bases,
+                                          uint64_t max_bytes) {
+  if (max_bytes == 0 || !tile_extract_ || !tile_extract_->archive) {
+    return 0;
+  }
+  midgard::tar& archive = *tile_extract_->archive;
+  const char* base = archive.mm.get();
+  const uint64_t archive_size = archive.mm.size();
+  static const uint64_t page_size = []() -> uint64_t {
+    const long p = ::sysconf(_SC_PAGESIZE);
+    return p > 0 ? static_cast<uint64_t>(p) : 4096;
+  }();
+  const TileRegion* region = TileRegion::Get();
+  const bool pinned = region && region->tar_file() == archive.tar_file;
+
+  std::vector<ByteRange> wanted;
+  uint64_t charged = 0;
+  for (const auto& id : tile_bases) {
+    const auto t = tile_extract_->tiles.find(id.tile_base().value);
+    if (t == tile_extract_->tiles.cend()) {
+      continue;
+    }
+    const uint64_t offset = static_cast<uint64_t>(t->second.first - base);
+    const uint64_t size = t->second.second;
+    if (pinned && region->IsLocked(offset, size)) {
+      continue;
+    }
+    const ByteRange r = AlignToPages(offset, size, page_size, archive_size);
+    if (r.length == 0) {
+      continue;
+    }
+    // The caller orders tiles by priority, so stop at the first one that does not fit.
+    if (charged + r.length > max_bytes) {
+      break;
+    }
+    charged += r.length;
+    wanted.push_back(r);
+  }
+
+  uint64_t advised = 0;
+  for (const auto& r : MergeRanges(std::move(wanted), page_size)) {
+    archive.advise_range(MADV_WILLNEED, r.offset, r.length);
+    advised += r.length;
+  }
+  return advised;
 }
 
 void GraphReader::load_remote_tar_offsets() {

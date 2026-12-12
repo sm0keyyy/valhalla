@@ -2,9 +2,11 @@
 #include "midgard/distanceapproximator.h"
 #include "midgard/logging.h"
 #include "midgard/instrument.h" // CarVitals fork: shared per-phase instrumentation
+#include "baldr/tile_region.h"  // CarVitals fork (speed2 V-1): tile listing for the prefetch
 
 #include <algorithm>
 #include <cstdlib>
+#include <vector>
 
 using namespace valhalla::midgard;
 using namespace valhalla::baldr;
@@ -40,6 +42,45 @@ std::vector<GeoPoint<PrecisionT>> OriginEdgeShape(const std::vector<GeoPoint<Pre
 
   // we got through the whole shape didnt reach the distance, floating point noise probably
   return pts;
+}
+
+// CarVitals fork (speed2 V-1): preload tiles before the expansion. The isochrone's
+// cold-call cost is page faults on tar tiles it has not touched yet; MADV_WILLNEED over
+// them turns those into asynchronous readahead. VALHALLA_ISO_PREFETCH_MAX_BYTES caps the
+// page-aligned bytes advised per request (default 0 = off).
+const uint64_t kPrefetchMaxBytes = EnvByteCount("VALHALLA_ISO_PREFETCH_MAX_BYTES", 0);
+// Same variable and default as the 0001 hierarchy gate in dijkstras.cc: past this path
+// distance the expansion stops descending into level 2, so level 2 is only needed near
+// the origin. 0 = no gate, level 2 is then unbounded and is not prefetched.
+const uint32_t kPrefetchHierDistM = []() -> uint32_t {
+  const char* e = std::getenv("VALHALLA_ISO_HIER_DIST_M");
+  return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 25000u;
+}();
+// Extra radius around the gate for level 2 tiles (km): path distance is longer than the
+// straight line, so tiles a bit past the gate distance can still be entered.
+constexpr double kPrefetchLocalMarginKm = 15.0;
+
+// Tiles to prefetch, highest priority first: level 0 over the reach bbox, then level 2
+// within the gate distance (+margin) of an origin (the dense near field, a bounded set),
+// then level 1 over the reach bbox (the broad far field). Nearest to an origin first within
+// each level. The caller applies the byte cap in this order.
+std::vector<GraphId> PrefetchTileList(const AABB2<PointLL>& reach,
+                                      const std::vector<PointLL>& origins,
+                                      uint32_t hier_dist_m) {
+  std::vector<GraphId> ids;
+  for (const auto& t : ListTilesInBBox(reach, 0, origins)) {
+    ids.push_back(t.id);
+  }
+  if (hier_dist_m > 0) {
+    const double radius_km = hier_dist_m / 1000.0 + kPrefetchLocalMarginKm;
+    for (const auto& t : ListTilesNear(origins, radius_km, 2)) {
+      ids.push_back(t.id);
+    }
+  }
+  for (const auto& t : ListTilesInBBox(reach, 1, origins)) {
+    ids.push_back(t.id);
+  }
+  return ids;
 }
 
 } // namespace
@@ -202,6 +243,22 @@ std::shared_ptr<const GriddedData<2>> Isochrone::Expand(const ExpansionType& exp
   {
     midgard::instr::Span _s("iso.construct_tile"); // grid alloc (sized to contour bbox)
     ConstructIsoTile(expansion_type == ExpansionType::multimodal, api, mode);
+  }
+  // CarVitals fork (speed2 V-1): advise the kernel about the tiles this expansion will touch,
+  // between building the grid (its bounds are the reach bbox) and the first settled edge.
+  // Tiles locked by the tile region are skipped inside PrefetchTileExtract.
+  if (kPrefetchMaxBytes > 0) {
+    midgard::instr::Span _s("iso.prefetch");
+    std::vector<PointLL> origins;
+    origins.reserve(api.options().locations_size());
+    for (const auto& location : api.options().locations()) {
+      origins.emplace_back(location.ll().lng(), location.ll().lat());
+    }
+    const uint64_t advised =
+        reader.PrefetchTileExtract(PrefetchTileList(isotile_->TileBounds(), origins,
+                                                    kPrefetchHierDistM),
+                                   kPrefetchMaxBytes);
+    midgard::instr::counter("iso.prefetch_bytes", static_cast<double>(advised));
   }
   // Compute the expansion
   {
